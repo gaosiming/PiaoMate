@@ -132,6 +132,7 @@ static class T
         ChangelogTests(repo);
         CompanyListTests();
         AuditFixTests(f1);
+        InputRouterTests(repo, f1, f2).GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -737,6 +738,167 @@ static class T
         Eq(true, sw.ElapsedMilliseconds < 2000, "5000条读写查重耗时可控(" + sw.ElapsedMilliseconds + "ms)");
 
         Directory.Delete(tmp, true);
+    }
+
+    /// <summary>输入路由：文件、二维码图片、网址、多行文字、剪贴板与历史门禁。全部虚构数据，模拟网络。</summary>
+    static async System.Threading.Tasks.Task InputRouterTests(string repo, string f1, string f2)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_route_" + Guid.NewGuid().ToString("N"));
+        string folder = Path.Combine(tmp, "文件夹");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            const string Down = "https://fp.example.test/h5/down";
+            const string Issue = "https://fp.example.test/h5/apply";
+            const string Direct = "https://fp.example.test/f/direct.pdf";
+            const string QrImage = "https://img.example.test/qr.png";
+            const string Verify = "01,32,,26110000000000000001,34.92,20260827,,1A2B,";
+            const string Nuonuo = "https://nnfp.jss.com.cn/scan-invoice/printQrcode?paramList=";
+            byte[] pdf1 = File.ReadAllBytes(f1);
+            byte[] qrIssue; using (var q = Qr(Issue, 240)) qrIssue = Png(q);
+
+            var calls = new List<string>();
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> get = (u, ct) =>
+            {
+                calls.Add(u.AbsoluteUri);
+                Func<string, FetchResult> html = body => new FetchResult { FinalUri = u, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes(body) };
+                FetchResult r;
+                if (u.AbsoluteUri == Down) r = html("<a href=\"/api/file?id=1&fmt=pdf\">下载</a>");
+                else if (u.AbsoluteUri == Issue) r = html("<form><input name=title><button>提交开票</button></form>");
+                else if (u.AbsoluteUri == Direct) r = new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "direct.pdf", Body = pdf1 };
+                else if (u.AbsoluteUri == QrImage) r = new FetchResult { FinalUri = u, ContentType = "image/png", Body = qrIssue };
+                else if (u.AbsoluteUri == "https://fp.example.test/ofd-only") r = html("<a href='/api/download?type=ofd'>下载</a>");
+                else if (u.AbsoluteUri == "https://fp.example.test/a.ofd") r = new FetchResult { FinalUri = u, ContentType = "application/octet-stream", Body = new byte[] { 80, 75, 3, 4 } };
+                else if (u.AbsoluteUri == "https://fp.example.test/jump-apply") r = html("<meta http-equiv=\"refresh\" content=\"0;url=/h5/apply\">");
+                else if (u.AbsoluteUri == "https://fp.example.test/jump-down") r = html("<script>location.href='/h5/down'</script>");
+                else if (u.AbsoluteUri == "https://fp.example.test/jump-dead") r = html("<script>location.replace('/gone')</script><form></form>");
+                else if (u.AbsoluteUri == "https://fp.example.test/view?format=xml") r = html("<a href=\"/f/direct.pdf\">下载</a>");
+                else if (u.AbsoluteUri == "https://fp.example.test/timeout") throw new System.Threading.Tasks.TaskCanceledException("请求超时");
+                else if (u.AbsoluteUri.StartsWith(Nuonuo)) r = html("<div id=app></div>");
+                else throw new Exception("404");
+                return System.Threading.Tasks.Task.FromResult(r);
+            };
+            Func<Uri, IDictionary<string, string>, Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> post = (u, form, referer, ct) =>
+            {
+                string json = form["paramList"] == "OK"
+                    ? "{\"status\":\"0000\",\"routeView\":\"INVOICE_TEMPLATE_VIEW\",\"data\":{\"invoiceSimpleVo\":{\"url\":\"https://inv.jss.com.cn/fp2/TESTTOKEN.pdf\"}}}"
+                    : "{\"status\":\"0000\",\"routeView\":\"VALID_CODE_VIEW\"}";
+                return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/json", Body = System.Text.Encoding.UTF8.GetBytes(json) });
+            };
+
+            var history = new InvoiceHistory(Path.Combine(tmp, "history.tsv"));
+            var router = new InputRouter(history, get, post);
+
+            // 本地文件与文件夹
+            string notInvoice = Path.Combine(tmp, "说明.pdf");
+            var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
+            var font = builder.AddStandard14Font(UglyToad.PdfPig.Fonts.Standard14Fonts.Standard14Font.Helvetica);
+            builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4).AddText("not an invoice", 12, new UglyToad.PdfPig.Core.PdfPoint(40, 700), font);
+            File.WriteAllBytes(notInvoice, builder.Build());
+            string broken = Path.Combine(tmp, "损坏.pdf"); File.WriteAllText(broken, "not a pdf");
+            string other = Path.Combine(tmp, "备注.txt"); File.WriteAllText(other, "hello");
+            string missing = Path.Combine(tmp, "不存在.pdf");
+
+            var res = await router.RouteFiles(new[] { f1, notInvoice, broken, other, missing, folder });
+            Eq("OrganizePdf,Unsupported,Unsupported,Unsupported,Unsupported,ScanFolder", string.Join(",", res.Select(x => x.Kind)), "文件路由分类");
+            Eq(true, res[0].Invoice != null && res[0].Invoice.Number == SampleInvoice.A.Number && res[0].Path == f1, "发票 PDF 带解析结果");
+            Eq(GateState.None, res[0].Gate, "新发票无门禁");
+            Eq(true, res[1].Reason.Contains("不是可识别的发票"), "非发票 PDF 原因");
+            Eq(true, res[2].Reason.Contains("不是可识别的发票"), "损坏 PDF 原因");
+            Eq(true, res[3].Reason.Contains("图片或 PDF"), "其他文件原因");
+            Eq(true, res[4].Reason.Contains("不存在"), "不存在路径原因");
+            Eq(folder, res[5].Path, "文件夹路径");
+            Eq(0, calls.Count, "本地文件不访问网络");
+
+            // 二维码图片
+            Func<string, string, string> qrFile = (name, content) =>
+            {
+                string p = Path.Combine(tmp, name);
+                using (var q = Qr(content, 240)) File.WriteAllBytes(p, Png(q));
+                return p;
+            };
+            string pngDown = qrFile("down.png", Down), pngIssue = qrFile("issue.png", Issue);
+            string pngVerify = qrFile("verify.png", Verify), pngPath = qrFile("path.png", f1);
+            string blank = Path.Combine(tmp, "blank.png");
+            using (var empty = new System.Drawing.Bitmap(200, 200)) File.WriteAllBytes(blank, Png(empty));
+
+            res = await router.RouteFiles(new[] { pngDown, pngIssue, blank, pngVerify, pngPath });
+            Eq("DownloadUrl,IssueInBrowser,Unsupported,Unsupported,Unsupported", string.Join(",", res.Select(x => x.Kind)), "二维码图片路由分类");
+            Eq(true, res[0].Url == Down && res[0].Path == pngDown, "下载二维码的网址与图片路径");
+            Eq(Issue, res[1].Url, "开票二维码网址");
+            Eq(true, res[2].Reason.Contains("未识别到二维码"), "无二维码图片原因");
+            Eq(true, res[3].Reason.Contains("查验二维码"), "查验二维码原因");
+            Eq(true, res[4].Reason.Contains("不是网址"), "二维码中的本地路径不访问");
+            using (var q = Qr(Issue, 240)) res = await router.RouteImage(q);
+            Eq(true, res.Count == 1 && res[0].Kind == RouteKind.IssueInBrowser && res[0].Url == Issue && res[0].Source == "图片", "Bitmap 二维码路由");
+            using (var empty = new System.Drawing.Bitmap(200, 200)) res = await router.RouteImage(empty);
+            Eq(RouteKind.Unsupported, res.Single().Kind, "Bitmap 无二维码");
+
+            // 网址
+            Func<string, System.Threading.Tasks.Task<RouteItem>> one = async url => (await router.RouteText(url)).Single();
+            Eq(RouteKind.DownloadUrl, (await one(Down)).Kind, "下载页");
+            Eq(RouteKind.IssueInBrowser, (await one(Issue)).Kind, "开票页");
+            var item = await one(Direct);
+            Eq(true, item.Kind == RouteKind.DownloadUrl && item.Invoice != null && item.Invoice.Ok && item.Invoice.Path == "" && item.Gate == GateState.None, "PDF 直链带解析结果");
+            item = await one(QrImage);
+            Eq(true, item.Kind == RouteKind.IssueInBrowser && item.Url == Issue && item.Source == QrImage, "图片链接中的开票二维码");
+            Eq(RouteKind.DownloadUrl, (await one(Nuonuo + "OK")).Kind, "适配器返回 PDF");
+            item = await one(Nuonuo + "CODE");
+            Eq(true, item.Kind == RouteKind.IssueInBrowser && item.Reason.Contains("【诺诺网】") && item.Reason.Contains("验证码"), "适配器需要浏览器");
+            item = await one("https://fp.example.test/ofd-only");
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("OFD"), "页面只有 OFD");
+            item = await one("https://fp.example.test/a.ofd");
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("OFD"), "OFD 直链");
+            item = await one("https://none.example.test/x");
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("404"), "访问失败原因");
+            item = await one("https://fp.example.test/timeout");
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("超时"), "请求超时不中断路由");
+            item = await one("https://fp.example.test/jump-apply");
+            Eq(true, item.Kind == RouteKind.IssueInBrowser && item.Url == "https://fp.example.test/jump-apply", "跳转到开票页");
+            Eq(RouteKind.DownloadUrl, (await one("https://fp.example.test/jump-down")).Kind, "跳转到下载页");
+            Eq(RouteKind.IssueInBrowser, (await one("https://fp.example.test/jump-dead")).Kind, "跳转目标打不开时仍用浏览器");
+            Eq(RouteKind.DownloadUrl, (await one("https://fp.example.test/view?format=xml")).Kind, "网址参数含 xml 的网页按页面内容判断");
+            Eq(1, (await router.RouteText(f1 + "\n" + f1.ToUpperInvariant())).Count, "本地路径去重不区分大小写");
+            var cancel = new System.Threading.CancellationTokenSource(); cancel.Cancel();
+            bool cancelled = false;
+            try { await router.RouteText(Down, cancel.Token); } catch (OperationCanceledException) { cancelled = true; }
+            Eq(true, cancelled, "调用方取消时抛出");
+
+            // 多行混合文本
+            res = await router.RouteText("您的发票：" + Down + " 开票请点 " + Issue + "\r\n\r\n\"" + f1 + "\"\r\n" + folder + "\n谢谢惠顾\n" + Verify + "\n" + missing + "\n" + Down);
+            Eq("DownloadUrl,IssueInBrowser,OrganizePdf,ScanFolder,Unsupported,Unsupported,Unsupported", string.Join(",", res.Select(x => x.Kind)), "多行混合文本分类且去重");
+            Eq(true, res[5].Reason.Contains("查验二维码"), "文本中的查验内容");
+            Eq(0, (await router.RouteText("  \r\n ")).Count, "空白文本无结果");
+
+            // 剪贴板
+            res = await router.RouteClipboard(new ClipboardInput { Files = new[] { f1, folder }, Text = Issue });
+            Eq("OrganizePdf,ScanFolder", string.Join(",", res.Select(x => x.Kind)), "剪贴板文件优先");
+            using (var q = Qr(Down, 240)) res = await router.RouteClipboard(new ClipboardInput { Image = q, Text = Issue });
+            Eq(true, res.Single().Url == Down && res[0].Source == "剪贴板图片", "剪贴板图片优先于文字");
+            using (var empty = new System.Drawing.Bitmap(200, 200)) res = await router.RouteClipboard(new ClipboardInput { Image = empty, Text = Issue });
+            Eq(true, res.Single().Url == Issue, "图片无二维码时用文字中的网址");
+            res = await router.RouteClipboard(new ClipboardInput { Text = Issue });
+            Eq(RouteKind.IssueInBrowser, res.Single().Kind, "剪贴板文字");
+            res = await router.RouteClipboard(new ClipboardInput());
+            Eq(true, res.Single().Kind == RouteKind.Unsupported && res[0].Reason.Contains("剪贴板"), "空剪贴板");
+
+            // 历史门禁：路由器创建后写入的记录（含其他实例写入的）应能查到
+            var writer = new InvoiceHistory(history.FilePath);
+            writer.RecordImport(InvoiceParser.Parse(f1), "整理", Organizer.Hash(f1));
+            res = await router.RouteFiles(new[] { f1, f2 });
+            Eq(true, res[0].Gate == GateState.Imported && res[0].ImportRecord != null && res[0].ExportRecord == null, "已导入门禁");
+            Eq(GateState.None, res[1].Gate, "未记录的发票无门禁");
+            item = await one(Direct);
+            Eq(GateState.Imported, item.Gate, "PDF 直链也查门禁");
+            history.RecordExport(new[] { InvoiceParser.Parse(f2) }, "导出");
+            history.RecordExport(new[] { InvoiceParser.Parse(f1) }, "导出");
+            res = await router.RouteFiles(new[] { f1, f2 });
+            Eq(true, res[0].Gate == GateState.Exported && res[0].ImportRecord != null && res[0].ExportRecord != null, "导入且导出时以已导出为准");
+            Eq(true, res[1].Gate == GateState.Exported && res[1].ImportRecord == null, "已导出门禁");
+
+            Eq(false, File.ReadAllText(Path.Combine(repo, "src", "InputRouter.cs")).Contains("Windows.Forms"), "InputRouter 不依赖 WinForms");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
     }
 
     /// <summary>代码质量审计修复回归测试：历史索引一致性、平台域名校验、大额匹配防 OOM、归档原地重扫、配置健壮性。</summary>

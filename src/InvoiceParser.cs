@@ -49,9 +49,21 @@ namespace PiaoMate
         public static Invoice Parse(string path)
         {
             var inv = new Invoice { Path = path, FileName = System.IO.Path.GetFileName(path) };
+            return Read(inv, options => PdfDocument.Open(path, options));
+        }
+
+        /// <summary>解析内存中的 PDF（尚未保存到磁盘），返回的 Invoice.Path 为空。</summary>
+        public static Invoice Parse(byte[] pdf, string fileName)
+        {
+            var inv = new Invoice { Path = "", FileName = fileName ?? "" };
+            return Read(inv, options => PdfDocument.Open(pdf, options));
+        }
+
+        static Invoice Read(Invoice inv, Func<ParsingOptions, PdfDocument> open)
+        {
             try
             {
-                using (var doc = PdfDocument.Open(path, new ParsingOptions { UseLenientParsing = true, SkipMissingFonts = true }))
+                using (var doc = open(new ParsingOptions { UseLenientParsing = true, SkipMissingFonts = true }))
                 {
                     if (doc.NumberOfPages < 1) throw new Exception("PDF 没有页面");
                     Page page = doc.GetPage(1);

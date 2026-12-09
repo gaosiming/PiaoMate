@@ -38,7 +38,7 @@ namespace PiaoMate
     /// </summary>
     public class Downloader : IDisposable
     {
-        const int MaxDepth = 4, MaxFetches = 16;
+        internal const int MaxDepth = 4, MaxFetches = 16;
         const long MaxBytes = 40L * 1024 * 1024;
         readonly Func<Uri, CancellationToken, Task<FetchResult>> fetch;
         readonly Func<Uri, IDictionary<string, string>, Uri, CancellationToken, Task<FetchResult>> post;
@@ -232,7 +232,7 @@ namespace PiaoMate
             return false;
         }
 
-        static bool IsImage(FetchResult r)
+        internal static bool IsImage(FetchResult r)
         {
             var b = r.Body;
             if ((r.ContentType ?? "").StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return true;
@@ -241,9 +241,17 @@ namespace PiaoMate
                    (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') || (b[0] == 'B' && b[1] == 'M');
         }
 
-        static bool IsOfd(string u) { return Regex.IsMatch(u, @"\.(ofd|xml)(\?|$)|[?&](type|format|fileType)=(ofd|xml)\b", RegexOptions.IgnoreCase); }
+        internal static bool IsOfd(string u) { return Regex.IsMatch(u, @"\.(ofd|xml)(\?|$)|[?&](type|format|fileType)=(ofd|xml)\b", RegexOptions.IgnoreCase); }
 
         static readonly Regex SkipRe = new Regex(@"\.(css|js|png|jpe?g|gif|ico|svg|webp|woff2?|ttf|eot|map|mp3|mp4)(\?|#|$)", RegexOptions.IgnoreCase);
+
+        static readonly Regex DownloadWordRe = new Regex("download|xiazai|/down|getfile|fileurl", RegexOptions.IgnoreCase);
+
+        /// <summary>网址本身像下载地址；<see cref="ExtractCandidates"/> 结果中不满足的只是页面跳转。</summary>
+        internal static bool LooksLikeDownload(Uri u)
+        {
+            return u.AbsoluteUri.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0 || DownloadWordRe.IsMatch(u.AbsoluteUri);
+        }
 
         /// <summary>从 HTML/JSON 文本中提取可能指向 PDF 的链接，按可能性排序。</summary>
         public static List<Uri> ExtractCandidates(string html, Uri baseUri)
@@ -265,7 +273,7 @@ namespace PiaoMate
                 int score = bonus;
                 if (Regex.IsMatch(u.AbsolutePath, @"\.pdf$", RegexOptions.IgnoreCase)) score += 100;
                 else if (s.Contains("pdf")) score += 60;
-                if (Regex.IsMatch(s, "download|xiazai|/down|getfile|fileurl")) score += 30;
+                if (DownloadWordRe.IsMatch(s)) score += 30;
                 if (score <= 0) return;
                 if (!seen.Add(u.AbsoluteUri)) return;
                 scored.Add(new KeyValuePair<Uri, int>(u, score));
@@ -284,7 +292,7 @@ namespace PiaoMate
             return scored.OrderByDescending(k => k.Value).Select(k => k.Key).Take(8).ToList();
         }
 
-        static string DecodeText(byte[] body, string contentType)
+        internal static string DecodeText(byte[] body, string contentType)
         {
             Encoding enc = null;
             var m = Regex.Match(contentType ?? "", @"charset\s*=\s*""?([\w-]+)", RegexOptions.IgnoreCase);
@@ -313,7 +321,7 @@ namespace PiaoMate
         static string Shorten(string s, int n) { s = (s ?? "").Replace("\r", " ").Replace("\n", " "); return s.Length > n ? s.Substring(0, n) + "…" : s; }
 
         /// <summary>真实网络访问：自动跟随重定向、保留 Cookie、模拟手机浏览器。</summary>
-        class HttpFetcher : IDisposable
+        internal class HttpFetcher : IDisposable
         {
             readonly HttpClient client;
             public void Dispose() { client.Dispose(); }
