@@ -36,22 +36,27 @@ namespace PiaoMate
     /// 发票下载：输入网址或二维码内容，自动跟随重定向/页面中的 PDF 链接下载发票。
     /// 网络访问通过 fetch 注入，便于离线测试。
     /// </summary>
-    public class Downloader
+    public class Downloader : IDisposable
     {
         const int MaxDepth = 4, MaxFetches = 16;
         const long MaxBytes = 40L * 1024 * 1024;
         readonly Func<Uri, CancellationToken, Task<FetchResult>> fetch;
         readonly Func<Uri, IDictionary<string, string>, Uri, CancellationToken, Task<FetchResult>> post;
+        readonly HttpFetcher ownedHttp;
 
         /// <param name="fetch">GET 请求（测试时注入）。</param>
         /// <param name="post">表单 POST 请求，供平台适配器调用开票平台接口（测试时注入）。</param>
         public Downloader(Func<Uri, CancellationToken, Task<FetchResult>> fetch = null,
                           Func<Uri, IDictionary<string, string>, Uri, CancellationToken, Task<FetchResult>> post = null)
         {
-            HttpFetcher http = null;
-            if (fetch == null || post == null) http = new HttpFetcher();
-            this.fetch = fetch ?? http.Fetch;
-            this.post = post ?? http.Post;
+            if (fetch == null || post == null) ownedHttp = new HttpFetcher();
+            this.fetch = fetch ?? ownedHttp.Fetch;
+            this.post = post ?? ownedHttp.Post;
+        }
+
+        public void Dispose()
+        {
+            if (ownedHttp != null) ownedHttp.Dispose();
         }
 
         static readonly Regex UrlRe = new Regex(@"https?://[^\s""'<>，。；、）)\]]+", RegexOptions.IgnoreCase);
@@ -179,7 +184,7 @@ namespace PiaoMate
                 }
                 return;
             }
-            string ct = r.ContentType.ToLowerInvariant();
+            string ct = (r.ContentType ?? "").ToLowerInvariant();
             if (Regex.IsMatch(ct, "ofd|xml") && !ct.Contains("html")) { st.SawOfd = true; return; }
             if (r.Body.Length > 4 * 1024 * 1024) return;
             st.SawHtml = true;
@@ -230,7 +235,7 @@ namespace PiaoMate
         static bool IsImage(FetchResult r)
         {
             var b = r.Body;
-            if (r.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return true;
+            if ((r.ContentType ?? "").StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return true;
             if (b.Length < 4) return false;
             return (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') || (b[0] == 0xFF && b[1] == 0xD8) ||
                    (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') || (b[0] == 'B' && b[1] == 'M');
@@ -308,9 +313,10 @@ namespace PiaoMate
         static string Shorten(string s, int n) { s = (s ?? "").Replace("\r", " ").Replace("\n", " "); return s.Length > n ? s.Substring(0, n) + "…" : s; }
 
         /// <summary>真实网络访问：自动跟随重定向、保留 Cookie、模拟手机浏览器。</summary>
-        class HttpFetcher
+        class HttpFetcher : IDisposable
         {
             readonly HttpClient client;
+            public void Dispose() { client.Dispose(); }
             public HttpFetcher()
             {
                 try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
@@ -374,27 +380,29 @@ namespace PiaoMate
                     if (!resp.IsSuccessStatusCode) throw new HttpStatusException((int)resp.StatusCode, "服务器返回 " + (int)resp.StatusCode + " " + resp.ReasonPhrase);
                     var len = resp.Content.Headers.ContentLength;
                     if (len.HasValue && len.Value > MaxBytes) throw new Exception("文件过大");
-                    var ms = new MemoryStream();
-                    using (var s = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (var ms = new MemoryStream())
                     {
-                        var buf = new byte[81920]; int n;
-                        while ((n = await s.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                        using (var s = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
                         {
-                            ms.Write(buf, 0, n);
-                            if (ms.Length > MaxBytes) throw new Exception("文件过大");
+                            var buf = new byte[81920]; int n;
+                            while ((n = await s.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                            {
+                                ms.Write(buf, 0, n);
+                                if (ms.Length > MaxBytes) throw new Exception("文件过大");
+                            }
                         }
+                        var cd = resp.Content.Headers.ContentDisposition;
+                        string fn = "";
+                        if (cd != null) fn = (cd.FileNameStar ?? cd.FileName ?? "").Trim('"');
+                        if (fn.Length > 0) { try { fn = Uri.UnescapeDataString(fn); } catch { } }
+                        return new FetchResult
+                        {
+                            FinalUri = resp.RequestMessage != null ? resp.RequestMessage.RequestUri : uri,
+                            ContentType = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.ToString() : "",
+                            FileName = fn,
+                            Body = ms.ToArray()
+                        };
                     }
-                    var cd = resp.Content.Headers.ContentDisposition;
-                    string fn = "";
-                    if (cd != null) fn = (cd.FileNameStar ?? cd.FileName ?? "").Trim('"');
-                    if (fn.Length > 0) { try { fn = Uri.UnescapeDataString(fn); } catch { } }
-                    return new FetchResult
-                    {
-                        FinalUri = resp.RequestMessage != null ? resp.RequestMessage.RequestUri : uri,
-                        ContentType = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.ToString() : "",
-                        FileName = fn,
-                        Body = ms.ToArray()
-                    };
                 }
             }
         }

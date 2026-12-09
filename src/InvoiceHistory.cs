@@ -98,7 +98,19 @@ namespace PiaoMate
         {
             lock (sync)
             {
-                if (!File.Exists(path)) return;
+                if (!File.Exists(path))
+                {
+                    if (records.Count > 0 || lastWriteUtc != DateTime.MinValue)
+                    {
+                        importsByNum.Clear();
+                        exportsByNum.Clear();
+                        importsByHash.Clear();
+                        exportsByHash.Clear();
+                        records.Clear();
+                        lastWriteUtc = DateTime.MinValue;
+                    }
+                    return;
+                }
                 DateTime mtime;
                 try { mtime = File.GetLastWriteTimeUtc(path); } catch { return; }
                 DateTime time = now ?? DateTime.Now;
@@ -190,6 +202,7 @@ namespace PiaoMate
         public HistoryRecord FindImport(Invoice inv, string sha256 = null)
         {
             if (inv == null && string.IsNullOrEmpty(sha256)) return null;
+            if (sha256 == null) sha256 = FallbackHash(inv);
             lock (sync)
             {
                 HistoryRecord r;
@@ -275,10 +288,7 @@ namespace PiaoMate
             {
                 var sb = new StringBuilder();
                 foreach (var r in batch)
-                {
-                    AddInMemory(r);
                     sb.AppendLine(FormatLine(r));
-                }
                 try
                 {
                     string dir = Path.GetDirectoryName(path);
@@ -288,6 +298,8 @@ namespace PiaoMate
                 }
                 catch (IOException ex) { throw new IOException("无法保存发票历史记录：" + path, ex); }
                 catch (UnauthorizedAccessException ex) { throw new IOException("无法保存发票历史记录：" + path, ex); }
+                foreach (var r in batch)
+                    AddInMemory(r);
             }
         }
 

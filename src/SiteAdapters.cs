@@ -44,10 +44,24 @@ namespace PiaoMate
         public static SiteAdapter Find(Uri page) { return All.FirstOrDefault(a => a.CanHandle(page)); }
 
         // ---------- 工具 ----------
+        /// <summary>校验主机名是否等于指定域名或其子域名（避免后缀绕过，如 evilnuonuo.com）。</summary>
+        public static bool HostMatches(string host, string domain)
+        {
+            if (string.IsNullOrEmpty(host) || string.IsNullOrEmpty(domain)) return false;
+            return host.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+        }
+
         public static Dictionary<string, string> Query(Uri u)
         {
+            return u == null ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : ParseQuery(u.Query);
+        }
+
+        public static Dictionary<string, string> ParseQuery(string query)
+        {
             var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var part in u.Query.TrimStart('?').Split('&'))
+            if (string.IsNullOrEmpty(query)) return d;
+            foreach (var part in query.TrimStart('?').Split('&'))
             {
                 if (part.Length == 0) continue;
                 int i = part.IndexOf('=');
@@ -112,8 +126,8 @@ namespace PiaoMate
 
         public override bool CanHandle(Uri page)
         {
-            string h = page.Host.ToLowerInvariant();
-            if (!(h.EndsWith("jss.com.cn") || h.EndsWith("nuonuo.com"))) return false;
+            if (page == null) return false;
+            if (!(HostMatches(page.Host, "jss.com.cn") || HostMatches(page.Host, "nuonuo.com"))) return false;
             return page.AbsolutePath.IndexOf("printQrcode", StringComparison.OrdinalIgnoreCase) >= 0 && Query(page).ContainsKey("paramList");
         }
 
@@ -121,8 +135,15 @@ namespace PiaoMate
         {
             var q = Query(page);
             var res = new SiteResult();
+            string paramList;
+            if (!q.TryGetValue("paramList", out paramList) || string.IsNullOrEmpty(paramList))
+            {
+                res.Message = "链接缺少必要参数";
+                res.NeedsBrowser = true;
+                return res;
+            }
             string api = q.ContainsKey("isOuterPageReq") && q["isOuterPageReq"] == "true" ? "/invoice/scan/IvcDetail.do" : "/scan2/getIvcDetailShow.do";
-            var form = new Dictionary<string, string> { { "paramList", q["paramList"] } };
+            var form = new Dictionary<string, string> { { "paramList", paramList } };
             foreach (var k in new[] { "code", "aliView", "shortLinkSource" })
                 if (q.ContainsKey(k)) form[k] = q[k];
             var r = await ctx.Post(new Uri(page, api), form, page, ctx.Ct);
@@ -149,7 +170,7 @@ namespace PiaoMate
                         if (u.Length > 0 && !urls.Contains(u)) urls.Add(u);
                     }
                     foreach (var u in FindPdfUrls(Get(json, "data"))) if (!urls.Contains(u)) urls.Add(u);
-                    foreach (var u in urls) { Uri x; if (Uri.TryCreate(u, UriKind.Absolute, out x)) res.Files.Add(x); }
+                    foreach (var u in urls) { Uri x; if (Uri.TryCreate(u, UriKind.Absolute, out x) && (x.Scheme == Uri.UriSchemeHttp || x.Scheme == Uri.UriSchemeHttps)) res.Files.Add(x); }
                     if (res.Files.Count == 0)
                     {
                         res.Message = Str(json, "data.invoiceSimpleVo.ofdDownloadUrl").Length > 0
@@ -181,8 +202,8 @@ namespace PiaoMate
 
         public override bool CanHandle(Uri page)
         {
-            string h = page.Host.ToLowerInvariant();
-            if (!h.EndsWith("baiwang.com")) return false;
+            if (page == null) return false;
+            if (!HostMatches(page.Host, "baiwang.com")) return false;
             return page.AbsolutePath.IndexOf("/smkp-vue/", StringComparison.OrdinalIgnoreCase) >= 0 && Param(page).Length > 0;
         }
 
@@ -193,7 +214,7 @@ namespace PiaoMate
             string state;
             if (q.TryGetValue("state", out state) && state.Length > 0)
             {
-                var s = Query(new Uri("http://x/?" + state));
+                var s = ParseQuery(state);
                 foreach (var k in new[] { "f", "param" })
                     if (s.ContainsKey(k) && s[k].Length > 0) return s[k];
             }

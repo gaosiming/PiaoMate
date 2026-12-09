@@ -130,6 +130,7 @@ static class T
         BaiwangTests(f1).GetAwaiter().GetResult();
         ChangelogTests(repo);
         CompanyListTests();
+        AuditFixTests(f1);
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -617,6 +618,151 @@ static class T
         Eq(true, sw.ElapsedMilliseconds < 2000, "5000条读写查重耗时可控(" + sw.ElapsedMilliseconds + "ms)");
 
         Directory.Delete(tmp, true);
+    }
+
+    /// <summary>代码质量审计修复回归测试：历史索引一致性、平台域名校验、大额匹配防 OOM、归档原地重扫、配置健壮性。</summary>
+    static void AuditFixTests(string f1)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_audit_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. InvoiceHistory: FindImport 无发票号哈希回退、外部删除清空内存、写入失败不污染内存
+            string s1 = Path.Combine(tmp, "no_num.pdf");
+            File.Copy(f1, s1);
+            DateTime now = new DateTime(2026, 12, 7, 12, 0, 0);
+            string hp = Path.Combine(tmp, "h.tsv");
+            var hist = new InvoiceHistory(hp, now);
+            var noNum = new Invoice { Path = s1, FileName = "no_num.pdf", Amount = 34.92m, Ok = true };
+            hist.RecordImport(noNum, "整理", Organizer.Hash(s1), now);
+            Eq(true, hist.FindImport(noNum) != null, "FindImport无发票号回退哈希命中");
+            Eq(null, hist.FindImport(null, null), "FindImport空参数返回空");
+            Eq(null, hist.FindImport(new Invoice { Path = Path.Combine(tmp, "missing.pdf"), Ok = true }), "FindImport缺失文件安全返回空");
+
+            File.Delete(hp);
+            hist.ReloadIfChanged(now);
+            Eq(0, hist.Count, "历史文件被外部删除后内存清空");
+            Eq(null, hist.FindImport(noNum), "历史文件删除后查重返回空");
+
+            // 磁盘写入失败（目标路径是已存在的目录）不应污染内存索引
+            string dirAsFile = Path.Combine(tmp, "readonly_dir");
+            Directory.CreateDirectory(dirAsFile);
+            var failHist = new InvoiceHistory(dirAsFile, now);
+            bool threw = false;
+            try { failHist.RecordImport(new Invoice { Number = "26110000000000099999", Amount = 10m, Ok = true }, "测试", "", now); }
+            catch (IOException) { threw = true; }
+            Eq(true, threw, "历史写入失败抛出IOException");
+            Eq(0, failHist.Count, "历史写入失败不污染内存记录");
+            Eq(null, failHist.FindImportByNumber("26110000000000099999"), "历史写入失败不污染内存索引");
+
+            // 2. SiteAdapters: 严格域名边界校验，防后缀绕过；空参数、非 HTTP(S) 链接过滤；Baiwang state 含 # 不截断
+            Eq(true, SiteAdapter.HostMatches("nnfp.jss.com.cn", "jss.com.cn"), "子域名匹配");
+            Eq(true, SiteAdapter.HostMatches("NNFP.JSS.COM.CN", "jss.com.cn"), "子域名大小写不敏感匹配");
+            Eq(true, SiteAdapter.HostMatches("nuonuo.com", "nuonuo.com"), "根域名匹配");
+            Eq(false, SiteAdapter.HostMatches("evilnuonuo.com", "nuonuo.com"), "拒绝伪造后缀域名");
+            Eq(false, SiteAdapter.HostMatches("fakejss.com.cn", "jss.com.cn"), "拒绝伪造jss域名");
+            Eq(false, SiteAdapter.HostMatches("evilbaiwang.com", "baiwang.com"), "拒绝伪造百望域名");
+            Eq(false, SiteAdapter.HostMatches(null, "nuonuo.com"), "空主机名不匹配");
+            Eq(false, SiteAdapter.HostMatches("nuonuo.com", ""), "空域名不匹配");
+            Eq(0, SiteAdapter.Query(null).Count, "Query空Uri返回空字典");
+            Eq(null, SiteAdapter.Find(null), "Find空Uri返回空");
+            Eq(null, SiteAdapter.Find(new Uri("https://evilnuonuo.com/scan-invoice/printQrcode?paramList=1")), "诺诺适配器拒绝伪造域名");
+            Eq(null, SiteAdapter.Find(new Uri("https://evilbaiwang.com/smkp-vue/previewInvoiceAllEle?param=ABC")), "百望适配器拒绝伪造域名");
+            Eq("XYZ#123", BaiwangAdapter.Param(new Uri("https://pis.baiwang.com/smkp-vue/previewInvoiceAllEle?state=" + Uri.EscapeDataString("f=XYZ#123&from=wx"))), "百望state含井号不截断");
+
+            var nuonuo = new NuonuoAdapter();
+            bool postCalled = false;
+            var emptyParamRes = nuonuo.Resolve(
+                new Uri("https://nnfp.jss.com.cn/scan-invoice/printQrcode?paramList="),
+                new SiteContext { Post = (u, form, r, ct) => { postCalled = true; return System.Threading.Tasks.Task.FromResult(new FetchResult()); }, Ct = System.Threading.CancellationToken.None }
+            ).GetAwaiter().GetResult();
+            Eq(false, postCalled, "诺诺空paramList不发起POST");
+            Eq(true, emptyParamRes.NeedsBrowser && emptyParamRes.Message.Contains("缺少必要参数"), "诺诺空paramList返回缺参提示");
+
+            var schemeFilterRes = nuonuo.Resolve(
+                new Uri("https://nnfp.jss.com.cn/scan-invoice/printQrcode?paramList=TEST"),
+                new SiteContext
+                {
+                    Post = (u, form, r, ct) => System.Threading.Tasks.Task.FromResult(new FetchResult
+                    {
+                        FinalUri = u,
+                        ContentType = "application/json",
+                        Body = System.Text.Encoding.UTF8.GetBytes("{\"status\":\"0000\",\"routeView\":\"INVOICE_TEMPLATE_VIEW\",\"data\":{\"invoiceSimpleVo\":{\"url\":\"file:///C:/secret.pdf\"},\"medicalInvociePdfUrl\":\"https://nnfp.jss.com.cn/download/mock.pdf\"}}")
+                    }),
+                    Ct = System.Threading.CancellationToken.None
+                }
+            ).GetAwaiter().GetResult();
+            Eq(1, schemeFilterRes.Files.Count, "诺诺过滤非HTTP(S)协议链接");
+            Eq("https://nnfp.jss.com.cn/download/mock.pdf", schemeFilterRes.Files[0].AbsoluteUri, "诺诺保留合法HTTPS链接");
+
+            // 3. Downloader: IDisposable 释放与 ContentType 为 null 时的空安全处理
+            using (var dlDefault = new Downloader()) { }
+            byte[] pdfBytes = File.ReadAllBytes(s1);
+            string dlOut = Path.Combine(tmp, "dl_null_ct");
+            using (var dl = new Downloader((u, ct) =>
+            {
+                if (u.AbsoluteUri.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/pdf", Body = pdfBytes });
+                return System.Threading.Tasks.Task.FromResult(new FetchResult
+                {
+                    FinalUri = u,
+                    ContentType = null,
+                    Body = System.Text.Encoding.UTF8.GetBytes("<html><body><a href=\"https://mock.example.test/inv.pdf\">PDF</a></body></html>")
+                });
+            }))
+            {
+                var dlRes = dl.FromText("https://mock.example.test/page", dlOut, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Eq(1, dlRes.Pdfs.Count, "Downloader响应ContentType为null时不抛异常并提取PDF");
+            }
+
+            // 4. Matcher: null/非正目标与大额目标防 OOM 回退贪心
+            Eq(0, Matcher.Find(null, 100).Count, "Matcher空引用返回空");
+            Eq(0, Matcher.Find(new long[] { 100, 200 }, 0).Count, "Matcher零目标返回空");
+            Eq(0, Matcher.Find(new long[] { 100, 200 }, -50).Count, "Matcher负目标返回空");
+            var big = new long[] { 30000000L, 25000000L, 10000000L }; // 30万, 25万, 10万（分）
+            var bigRes = Matcher.Find(big, 35000000L);
+            Eq(true, bigRes.Count > 0 && Sum(big, bigRes) >= 35000000L, "大额目标回退贪心且满足不少于目标");
+
+            // 5. Organizer: 原地文件在有历史记录及同批重复时仍标记「已在归档位置」且 Verified=false；无效文件名兜底
+            string arc = Path.Combine(tmp, "arc");
+            var hOrg = new InvoiceHistory(Path.Combine(tmp, "org.tsv"), now);
+            var first = Organizer.Organize(new[] { InvoiceParser.Parse(s1) }, arc, false, hOrg, "整理");
+            Eq("已复制", first[0].Status, "首次归档成功");
+            var inplace = Organizer.Organize(new[] { InvoiceParser.Parse(first[0].Target) }, arc, false, hOrg, "整理");
+            Eq("已在归档位置", inplace[0].Status, "有历史记录时原地文件识别为已在归档位置");
+            Eq(false, inplace[0].Verified, "原地文件不标记为可删除");
+            var invArchived = InvoiceParser.Parse(first[0].Target);
+            var sameBatchInplace = Organizer.Organize(new[] { invArchived, invArchived }, arc, false, null, "整理");
+            Eq("已在归档位置", sameBatchInplace[0].Status, "无历史时原地文件首次识别为已在归档位置");
+            Eq("已在归档位置", sameBatchInplace[1].Status, "同批重复原地文件仍识别为已在归档位置");
+            Eq(false, sameBatchInplace[1].Verified, "同批重复原地文件不标记为可删除");
+            Eq(Path.Combine(Organizer.UnknownFolder, "未命名.pdf"), Organizer.RelativeTarget(new Invoice { FileName = "...", Ok = false }), "空文件名兜底");
+
+            // 6. Settings: BOM+注释行、DateFrom/DateTo格式解析、超大 CompanyN 溢出不中断后续配置加载、换行符清理
+            string badCfg = Path.Combine(tmp, "bad.config");
+            File.WriteAllText(badCfg, "\uFEFF   # Comment=Ignored\r\nCompany99999999999999999999=溢出公司|TAX0\r\nCompany1=正常公司|TAX1\r\nDateFrom=2026-02-28\r\nDateTo=2026-03-31\r\nCustomName=自定义抬头\r\nWinW=1200\r\n", System.Text.Encoding.UTF8);
+            var loaded = Settings.Load(badCfg);
+            Eq(1, loaded.Companies.Count, "溢出CompanyN跳过且不影响有效公司");
+            Eq("正常公司", loaded.Companies[0].Key, "有效公司加载成功");
+            Eq(new DateTime(2026, 2, 28), loaded.DateFrom, "DateFrom按yyyy-MM-dd解析");
+            Eq(new DateTime(2026, 3, 31), loaded.DateTo, "DateTo按yyyy-MM-dd解析");
+            Eq("自定义抬头", loaded.CustomName, "溢出后后续配置项仍正常加载");
+            Eq(1200, loaded.WinW, "溢出后窗口宽度仍正常加载");
+
+            string nlCfg = Path.Combine(tmp, "nl.config");
+            var nlSettings = new Settings { CustomName = "第一行\r\nTarget=999", Target = "100" };
+            nlSettings.Companies = new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>("示例公司\r\nWinW=1", "91110000MA00000001\nTarget=888") };
+            nlSettings.Save(nlCfg);
+            var nlLoaded = Settings.Load(nlCfg);
+            Eq("第一行Target=999", nlLoaded.CustomName, "配置保存清理换行防注入");
+            Eq("100", nlLoaded.Target, "配置换行清理不污染后续键值");
+            Eq("示例公司WinW=1", nlLoaded.Companies[0].Key, "公司名称换行清理防注入");
+            Eq("91110000MA00000001Target=888", nlLoaded.Companies[0].Value, "公司税号换行清理防注入");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
     }
 }
 

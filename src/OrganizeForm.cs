@@ -172,7 +172,12 @@ namespace PiaoMate
                 {
                     bag.Add(InvoiceParser.Parse(f));
                     int d = Interlocked.Increment(ref done);
-                    if (d % 5 == 0 || d == files.Count) BeginInvoke((Action)(() => bar.Value = Math.Min(bar.Maximum, d)));
+                    if ((d % 5 == 0 || d == files.Count) && IsHandleCreated && !IsDisposed)
+                    {
+                        try { BeginInvoke((Action)(() => { if (!IsDisposed) bar.Value = Math.Min(bar.Maximum, d); })); }
+                        catch (ObjectDisposedException) { }
+                        catch (InvalidOperationException) { }
+                    }
                 }));
                 invoices = bag.OrderBy(i => i.Ok ? 0 : 1).ThenBy(i => i.BuyerName).ThenBy(i => i.Date).ThenBy(i => i.FileName).ToList();
                 history.ReloadIfChanged();

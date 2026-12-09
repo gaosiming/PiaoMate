@@ -51,7 +51,18 @@ namespace PiaoMate
             BuildUi();
             LoadToUi();
             Shown += (s, e) => { if (Directory.Exists(txtDir.Text)) Scan(); };
-            FormClosing += (s, e) => { SaveFromUi(); if (WindowState == FormWindowState.Normal) { cfg.WinW = ClientSize.Width; cfg.WinH = ClientSize.Height; } cfg.Save(); };
+            FormClosing += (s, e) => { if (scanCts != null) scanCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { cfg.WinW = ClientSize.Width; cfg.WinH = ClientSize.Height; } cfg.Save(); };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && scanCts != null)
+            {
+                scanCts.Cancel();
+                scanCts.Dispose();
+                scanCts = null;
+            }
+            base.Dispose(disposing);
         }
 
         // ---------- UI ----------
@@ -313,7 +324,7 @@ namespace PiaoMate
         {
             string dir = txtDir.Text.Trim();
             if (!Directory.Exists(dir)) { MessageBox.Show(this, "请先选择有效的发票目录。", Text); return; }
-            if (scanCts != null) scanCts.Cancel();
+            if (scanCts != null) { scanCts.Cancel(); scanCts.Dispose(); }
             var cts = scanCts = new CancellationTokenSource();
             bool recurse = chkRecurse.Checked;
             btnScan.Enabled = false; bar.Visible = true; bar.Value = 0; lblStatus.Text = "正在扫描…";
@@ -331,7 +342,12 @@ namespace PiaoMate
                     {
                         bag.Add(InvoiceParser.Parse(f));
                         int d = Interlocked.Increment(ref done);
-                        if (d % 5 == 0 || d == files.Count) BeginInvoke((Action)(() => { if (!cts.IsCancellationRequested) bar.Value = Math.Min(bar.Maximum, d); }));
+                        if ((d % 5 == 0 || d == files.Count) && !cts.IsCancellationRequested && IsHandleCreated && !IsDisposed)
+                        {
+                            try { BeginInvoke((Action)(() => { if (!cts.IsCancellationRequested && !IsDisposed) bar.Value = Math.Min(bar.Maximum, d); })); }
+                            catch (ObjectDisposedException) { }
+                            catch (InvalidOperationException) { }
+                        }
                     });
                 });
                 results = bag.ToList();

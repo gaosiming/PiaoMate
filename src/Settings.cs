@@ -105,8 +105,10 @@ namespace PiaoMate
                 var d = new Dictionary<string, string>();
                 foreach (var line in File.ReadAllLines(path, Encoding.UTF8))
                 {
-                    int i = line.IndexOf('=');
-                    if (i > 0) d[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
+                    string trimmed = line.TrimStart('\uFEFF', ' ', '\t');
+                    if (trimmed.Length == 0 || trimmed[0] == '#') continue;
+                    int i = trimmed.IndexOf('=');
+                    if (i > 0) d[trimmed.Substring(0, i).Trim()] = trimmed.Substring(i + 1).Trim();
                 }
                 string v;
                 if (d.TryGetValue("InvoiceDir", out v)) s.InvoiceDir = v;
@@ -119,8 +121,8 @@ namespace PiaoMate
                 if (d.TryGetValue("Recurse", out v)) s.Recurse = v == "1";
                 if (d.TryGetValue("DateEnabled", out v)) s.DateEnabled = v == "1";
                 DateTime dt;
-                if (d.TryGetValue("DateFrom", out v) && DateTime.TryParse(v, out dt)) s.DateFrom = dt;
-                if (d.TryGetValue("DateTo", out v) && DateTime.TryParse(v, out dt)) s.DateTo = dt;
+                if (d.TryGetValue("DateFrom", out v) && (DateTime.TryParseExact(v, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out dt) || DateTime.TryParse(v, out dt))) s.DateFrom = dt;
+                if (d.TryGetValue("DateTo", out v) && (DateTime.TryParseExact(v, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out dt) || DateTime.TryParse(v, out dt))) s.DateTo = dt;
                 int n;
                 if (d.TryGetValue("CompanyChoice", out v)) s.CompanyChoice = v;
                 var comps = new List<KeyValuePair<int, KeyValuePair<string, string>>>();
@@ -128,8 +130,9 @@ namespace PiaoMate
                 {
                     var m = System.Text.RegularExpressions.Regex.Match(kv.Key, @"^Company(\d+)$");
                     int k = kv.Value.LastIndexOf('|');
-                    if (!m.Success || k < 0) continue;
-                    comps.Add(new KeyValuePair<int, KeyValuePair<string, string>>(int.Parse(m.Groups[1].Value),
+                    int idx;
+                    if (!m.Success || k < 0 || !int.TryParse(m.Groups[1].Value, out idx)) continue;
+                    comps.Add(new KeyValuePair<int, KeyValuePair<string, string>>(idx,
                         new KeyValuePair<string, string>(kv.Value.Substring(0, k).Trim(), kv.Value.Substring(k + 1).Trim())));
                 }
                 if (comps.Count > 0) s.Companies = comps.OrderBy(c => c.Key).Select(c => c.Value).ToList();
@@ -146,29 +149,31 @@ namespace PiaoMate
             return s;
         }
 
+        static string CleanLine(string s) { return string.IsNullOrEmpty(s) ? "" : s.Replace("\r", "").Replace("\n", ""); }
+
         public void Save(string path = null)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("InvoiceDir=" + InvoiceDir);
-            sb.AppendLine("ExportDir=" + ExportDir);
-            sb.AppendLine("ArchiveDir=" + ArchiveDir);
-            sb.AppendLine("Phone=" + Phone);
-            sb.AppendLine("Email=" + Email);
-            sb.AppendLine("IssueCompany=" + IssueCompany);
-            sb.AppendLine("DisclaimerAccepted=" + DisclaimerAccepted);
+            sb.AppendLine("InvoiceDir=" + CleanLine(InvoiceDir));
+            sb.AppendLine("ExportDir=" + CleanLine(ExportDir));
+            sb.AppendLine("ArchiveDir=" + CleanLine(ArchiveDir));
+            sb.AppendLine("Phone=" + CleanLine(Phone));
+            sb.AppendLine("Email=" + CleanLine(Email));
+            sb.AppendLine("IssueCompany=" + CleanLine(IssueCompany));
+            sb.AppendLine("DisclaimerAccepted=" + CleanLine(DisclaimerAccepted));
             sb.AppendLine("Recurse=" + (Recurse ? "1" : "0"));
             sb.AppendLine("DateEnabled=" + (DateEnabled ? "1" : "0"));
             sb.AppendLine("DateFrom=" + DateFrom.ToString("yyyy-MM-dd"));
             sb.AppendLine("DateTo=" + DateTo.ToString("yyyy-MM-dd"));
-            sb.AppendLine("CompanyChoice=" + CompanyChoice);
+            sb.AppendLine("CompanyChoice=" + CleanLine(CompanyChoice));
             sb.AppendLine("# 备选公司，格式：CompanyN=公司名称|纳税人识别号，可修改或新增（N 为序号）");
-            for (int i = 0; i < Companies.Count; i++) sb.AppendLine("Company" + (i + 1) + "=" + Companies[i].Key + "|" + Companies[i].Value);
-            sb.AppendLine("CustomName=" + CustomName);
-            sb.AppendLine("CustomTaxId=" + CustomTaxId);
-            sb.AppendLine("Target=" + Target);
+            for (int i = 0; i < Companies.Count; i++) sb.AppendLine("Company" + (i + 1) + "=" + CleanLine(Companies[i].Key) + "|" + CleanLine(Companies[i].Value));
+            sb.AppendLine("CustomName=" + CleanLine(CustomName));
+            sb.AppendLine("CustomTaxId=" + CleanLine(CustomTaxId));
+            sb.AppendLine("Target=" + CleanLine(Target));
             sb.AppendLine("WinW=" + WinW);
             sb.AppendLine("WinH=" + WinH);
-            sb.AppendLine("MainColOrder=" + MainColOrder);
+            sb.AppendLine("MainColOrder=" + CleanLine(MainColOrder));
             sb.AppendLine("AutoDeleteAfterOrganize=" + (AutoDeleteAfterOrganize ? "1" : "0"));
             sb.AppendLine("AutoDeletePromptYear=" + AutoDeletePromptYear);
             if (path != null) { File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false)); return; }

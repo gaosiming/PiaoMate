@@ -459,7 +459,24 @@ namespace PiaoMate
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) cts.Dispose();
+            if (disposing)
+            {
+                while (queue.Count > 0)
+                {
+                    var j = queue.Dequeue();
+                    if (j.Image != null) { j.Image.Dispose(); j.Image = null; }
+                }
+                if (lv != null)
+                {
+                    foreach (ListViewItem it in lv.Items)
+                    {
+                        var j = it.Tag as Job;
+                        if (j != null && j.Image != null) { j.Image.Dispose(); j.Image = null; }
+                    }
+                }
+                downloader.Dispose();
+                cts.Dispose();
+            }
             base.Dispose(disposing);
         }
     }

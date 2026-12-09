@@ -13,15 +13,15 @@ namespace PiaoMate
         public static List<int> Find(IList<long> amounts, long target)
         {
             var result = new List<int>();
-            if (target <= 0) return result;
+            if (amounts == null || target <= 0) return result;
             var order = Enumerable.Range(0, amounts.Count).Where(i => amounts[i] > 0).OrderByDescending(i => amounts[i]).ToList();
             if (order.Count == 0) return result;
             long total = order.Sum(i => amounts[i]);
             if (total < target) return result;
 
-            // 最小的"够数"组合，超出部分一定小于最大一张发票金额
+            // 最小的"够数"组合，超出部分一定小于最大一张发票金额；限制 DP 数组上限（约 80MB）避免 OOM
             long upper = target + amounts[order[0]];
-            if (upper > 400000000L || (double)order.Count * upper > 2.5e9) return Greedy(amounts, order, target);
+            if (upper > 20000000L || (double)order.Count * upper > 2.5e8) return Greedy(amounts, order, target);
 
             int S = (int)upper;
             var first = new int[S + 1];

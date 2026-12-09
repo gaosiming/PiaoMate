@@ -29,13 +29,13 @@ namespace PiaoMate
     public static class Organizer
     {
         public const string UnknownFolder = "_未识别";
+        static readonly HashSet<char> InvalidFileChars = new HashSet<char>(Path.GetInvalidFileNameChars());
 
         public static string Sanitize(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return "";
-            var bad = new HashSet<char>(Path.GetInvalidFileNameChars());
             var sb = new StringBuilder();
-            foreach (char c in s.Trim()) sb.Append(bad.Contains(c) ? '_' : c);
+            foreach (char c in s.Trim()) sb.Append(InvalidFileChars.Contains(c) ? '_' : c);
             return sb.ToString().Trim(' ', '.');
         }
 
@@ -60,7 +60,10 @@ namespace PiaoMate
         /// <summary>预览目标相对路径（不考虑重名）。</summary>
         public static string RelativeTarget(Invoice inv)
         {
-            return inv.Ok ? Path.Combine(FolderName(inv), FileName(inv)) : Path.Combine(UnknownFolder, Sanitize(inv.FileName));
+            if (inv.Ok) return Path.Combine(FolderName(inv), FileName(inv));
+            string fn = Sanitize(inv.FileName);
+            if (fn.Length == 0) fn = "未命名.pdf";
+            return Path.Combine(UnknownFolder, fn);
         }
 
         public static string Hash(string path)
@@ -115,6 +118,12 @@ namespace PiaoMate
                         var impRec = history.FindImport(inv, srcHash);
                         if (impRec != null)
                         {
+                            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(inv.Path), StringComparison.OrdinalIgnoreCase))
+                            {
+                                it.Target = target;
+                                it.Status = "已在归档位置";
+                                continue;
+                            }
                             if (File.Exists(target) && Hash(target) == srcHash)
                             {
                                 it.Target = target;
@@ -128,6 +137,12 @@ namespace PiaoMate
                         }
                         if (num.Length > 0 ? seenNums.Contains(num) : seenHashes.Contains(srcHash))
                         {
+                            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(inv.Path), StringComparison.OrdinalIgnoreCase))
+                            {
+                                it.Target = target;
+                                it.Status = "已在归档位置";
+                                continue;
+                            }
                             if (File.Exists(target) && Hash(target) == srcHash)
                             {
                                 it.Target = target;

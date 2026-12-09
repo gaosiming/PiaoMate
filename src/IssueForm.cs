@@ -57,7 +57,7 @@ namespace PiaoMate
             Load += async (s, e) => await InitWeb();
             FormClosed += (s, e) =>
             {
-                if (timer != null) timer.Stop();
+                if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
                 SaveFields();
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             };
@@ -263,8 +263,18 @@ namespace PiaoMate
                 using (var st = await e.Response.GetContentAsync())
                 {
                     if (st == null) return;
-                    var ms = new MemoryStream(); await st.CopyToAsync(ms);
-                    HandlePdf(ms.ToArray(), NameFromUri(uri));
+                    using (var ms = new MemoryStream())
+                    {
+                        var buf = new byte[81920];
+                        int n;
+                        const long maxBytes = 40L * 1024 * 1024;
+                        while ((n = await st.ReadAsync(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, n);
+                            if (ms.Length > maxBytes) return;
+                        }
+                        HandlePdf(ms.ToArray(), NameFromUri(uri));
+                    }
                 }
             }
             catch { }
@@ -329,8 +339,11 @@ namespace PiaoMate
                 var urls = Downloader.ExtractUrls(c);
                 if (urls.Count > 0)
                 {
-                    lblStatus.Text = "识别到二维码，正在跳转…";
-                    web.CoreWebView2.Navigate(urls[0]);
+                    if (web != null && web.CoreWebView2 != null)
+                    {
+                        lblStatus.Text = "识别到二维码，正在跳转…";
+                        web.CoreWebView2.Navigate(urls[0]);
+                    }
                     return;
                 }
                 // 检查是否为发票查验二维码
