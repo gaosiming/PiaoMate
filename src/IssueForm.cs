@@ -25,7 +25,7 @@ namespace PiaoMate
         readonly Action<List<OrganizeItem>> onOrganized;
         readonly HashSet<string> seen = new HashSet<string>();
         readonly HashSet<string> fetchedLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        readonly string tempDir = Path.Combine(Path.GetTempPath(), "PiaoMate_issue", Guid.NewGuid().ToString("N"));
+        readonly string tempDir;
         WebView2 web;
         ComboBox cmbCompany;
         TextBox txtPhone, txtEmail, txtUrl;
@@ -44,6 +44,7 @@ namespace PiaoMate
         public IssueForm(Settings cfg, string url, string archiveDir, InvoiceHistory history, Action<List<OrganizeItem>> onOrganized)
         {
             this.cfg = cfg; this.history = history ?? InvoiceHistory.Default; startUrl = url; this.archiveDir = archiveDir; this.onOrganized = onOrganized;
+            tempDir = Path.Combine(cfg.StagingOrTemp("PiaoMate_issue"), Guid.NewGuid().ToString("N"));
             Text = "扫码开票（内置浏览器）";
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei UI", 9f);

@@ -59,8 +59,6 @@ namespace PiaoMate
             {
                 if (running && MessageBox.Show(this, "仍有下载在进行，确定关闭吗？", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) { e.Cancel = true; return; }
                 cts.Cancel();
-                string d = txtDst.Text.Trim();
-                cfg.ArchiveDir = cfg.ExportDir.Length > 0 && string.Equals(d, Path.Combine(cfg.ExportDir, "发票整理"), StringComparison.OrdinalIgnoreCase) ? "" : d;
             };
         }
 
@@ -78,17 +76,14 @@ namespace PiaoMate
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
-            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, AutoSize = true };
+            var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, AutoSize = true };
             t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            txtDst = new TextBox { Dock = DockStyle.Fill };
-            var b1 = new Button { Text = "浏览…", AutoSize = true };
-            var b2 = new Button { Text = "打开", AutoSize = true };
-            b1.Click += (s, e) => { var p = FolderPicker.Pick(this, txtDst.Text.Trim(), "选择整理后存放的目录"); if (p != null) txtDst.Text = p; };
-            b2.Click += (s, e) => OpenDir(txtDst.Text.Trim());
-            t.Controls.Add(L("整理到："), 0, 0); t.Controls.Add(txtDst, 1, 0); t.Controls.Add(b1, 2, 0); t.Controls.Add(b2, 3, 0);
+            txtDst = new TextBox { Dock = DockStyle.Fill, ReadOnly = true };
+            var bOpen = new Button { Text = "打开", AutoSize = true };
+            bOpen.Click += (s, e) => OpenDir(txtDst.Text.Trim());
+            t.Controls.Add(L("发票库："), 0, 0); t.Controls.Add(txtDst, 1, 0); t.Controls.Add(bOpen, 2, 0);
             root.Controls.Add(t, 0, 0);
 
             var help = new Label
@@ -180,7 +175,11 @@ namespace PiaoMate
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        static void OpenDir(string d) { if (Directory.Exists(d)) Process.Start("explorer.exe", "\"" + d + "\""); }
+        void OpenDir(string d)
+        {
+            if (Directory.Exists(d)) Process.Start("explorer.exe", "\"" + d + "\"");
+            else MessageBox.Show(this, "发票库目录还不存在，下载整理后会自动创建。", Text);
+        }
         static void OpenUrl(string u) { try { Process.Start(u); } catch { } }
 
         void OpenSelectedUrl()
@@ -273,7 +272,7 @@ namespace PiaoMate
         {
             if (IsDisposed || j.Removed) return;
             string dst = txtDst.Text.Trim();
-            if (dst.Length == 0) { MessageBox.Show(this, "请先设置「整理到」目录。", Text); return; }
+            if (dst.Length == 0) { MessageBox.Show(this, "请先在主窗口选择发票根目录。", Text); return; }
             if (IssueForm.Companies(cfg).Count == 0) { MessageBox.Show(this, "还没有可用的开票抬头。请在主窗口筛选区选「自定义…」填写公司名称和税号，或在配置文件 PiaoMate.config 中用 CompanyN=名称|税号 添加备选公司。", Text); return; }
             if (!IssuePicker.Pick(this, cfg)) return;
             var f = new IssueForm(cfg, j.OpenUrl, dst, history, res =>
@@ -381,7 +380,7 @@ namespace PiaoMate
                     var j = queue.Dequeue();
                     if (j.Removed) continue;
                     string dst = txtDst.Text.Trim();
-                    if (dst.Length == 0) { SetRow(j, "失败", "请先设置「整理到」目录后重新添加", Color.Firebrick); continue; }
+                    if (dst.Length == 0) { SetRow(j, "失败", "请先在主窗口选择发票根目录后重新添加", Color.Firebrick); continue; }
                     lblStatus.Text = "正在处理：" + j.Source + (queue.Count > 0 ? "（还有 " + queue.Count + " 项）" : "");
                     SetRow(j, "处理中…", "", SystemColors.WindowText);
                     j.Running = true;
@@ -400,7 +399,16 @@ namespace PiaoMate
             var ct = cts.Token;
             var pdfs = new List<string>();
             bool temp = j.LocalPdf == null;
-            string tempDir = Path.Combine(Path.GetTempPath(), "PiaoMate_dl", Guid.NewGuid().ToString("N"));
+            string tempDir = Path.Combine(cfg.StagingOrTemp("PiaoMate_dl"), Guid.NewGuid().ToString("N"));
+            try { await RunJob(j, dst, tempDir, pdfs, ct); }
+            finally
+            {
+                if (temp) { try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { } }
+            }
+        }
+
+        async Task RunJob(Job j, string dst, string tempDir, List<string> pdfs, CancellationToken ct)
+        {
             DownloadOutcome o = null;
             if (j.LocalPdf != null) pdfs.Add(j.LocalPdf);
             else
@@ -452,7 +460,6 @@ namespace PiaoMate
             }
             finally
             {
-                if (temp) { try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { } }
                 if (j.Image != null) { j.Image.Dispose(); j.Image = null; }
             }
         }

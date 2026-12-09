@@ -9,17 +9,142 @@ namespace PiaoMate
     /// <summary>简单的 key=value 配置，保存在 exe 同目录（便携）；目录不可写时退回 %APPDATA%。</summary>
     public class Settings
     {
+        public const string LibraryFolder = "发票库", ExportFolder = "导出", StagingFolder = "下载暂存";
+        /// <summary>发票根目录。界面上只设置它，发票库 / 导出 / 下载暂存都按约定放在它下面。</summary>
+        public string RootDir = "";
+        /// <summary>以下三项来自旧版配置，非空时优先于根目录下的约定子目录；更换根目录时清空。</summary>
         public string InvoiceDir = "";
         public string ExportDir = "";
-        /// <summary>发票整理（归档）目录；为空时使用 导出目录\发票整理</summary>
         public string ArchiveDir = "";
         /// <summary>扫码开票时自动填写的手机号、邮箱，以及上次选择的开票公司（税号）</summary>
         public string Phone = "", Email = "", IssueCompany = "";
         /// <summary>已同意的免责声明版本（见 DisclaimerForm.Version），为空表示尚未同意。</summary>
         public string DisclaimerAccepted = "";
+        /// <summary>发票库（按 抬头_税号 归档）。</summary>
         public string EffectiveArchiveDir
         {
-            get { return ArchiveDir.Length > 0 ? ArchiveDir : (ExportDir.Length > 0 ? Path.Combine(ExportDir, "发票整理") : ""); }
+            get
+            {
+                if (ArchiveDir.Length > 0) return ArchiveDir;
+                if (RootDir.Length > 0) return Under(RootDir, LibraryFolder);
+                return ExportDir.Length > 0 ? Under(ExportDir, "发票整理") : "";
+            }
+        }
+        public string EffectiveExportDir { get { return ExportDir.Length > 0 ? ExportDir : Under(RootDir, ExportFolder); } }
+        /// <summary>主窗口扫描的发票目录，默认为发票库。</summary>
+        public string EffectiveInvoiceDir { get { return InvoiceDir.Length > 0 ? InvoiceDir : EffectiveArchiveDir; } }
+        /// <summary>根目录下的下载暂存目录；未设置根目录时为空。</summary>
+        public string StagingDir { get { return Under(RootDir, StagingFolder); } }
+        /// <summary>
+        /// 「整理发票」默认的待整理目录：发票目录在发票库之外时用它，否则用根目录；
+        /// 根目录就是导出目录时（旧配置推导）留空，避免把已导出的发票当作待整理。
+        /// </summary>
+        public string OrganizeSourceDir
+        {
+            get
+            {
+                string inv = EffectiveInvoiceDir;
+                if (inv.Length > 0 && !IsSameOrUnder(inv, EffectiveArchiveDir)) return inv;
+                return IsSameOrUnder(RootDir, EffectiveExportDir) ? "" : RootDir;
+            }
+        }
+
+        /// <summary>下载中间文件的存放位置：优先根目录下的下载暂存，否则系统临时目录下的 fallbackName。</summary>
+        public string StagingOrTemp(string fallbackName)
+        {
+            return StagingDir.Length > 0 ? StagingDir : Path.Combine(Path.GetTempPath(), fallbackName);
+        }
+
+        static string Under(string dir, string name)
+        {
+            if (dir.Length == 0) return "";
+            try { return Path.Combine(dir, name); }
+            catch (ArgumentException) { return ""; }
+        }
+
+        static string Normalize(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return "";
+            try { return Path.GetFullPath(dir.Trim()).TrimEnd('\\') + "\\"; }
+            catch { return ""; }
+        }
+
+        public static bool SameDir(string a, string b)
+        {
+            return string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsSameOrUnder(string path, string dir)
+        {
+            string p = Normalize(path), d = Normalize(dir);
+            return p.Length > 0 && d.Length > 0 && p.StartsWith(d, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>扫描 sourceDir 时是否应跳过该文件：位于导出或下载暂存目录中（除非扫描的就是这些目录）。</summary>
+        public bool IsManagedOutput(string file, string sourceDir)
+        {
+            return new[] { EffectiveExportDir, StagingDir }.Any(d => IsSameOrUnder(file, d) && !IsSameOrUnder(sourceDir, d));
+        }
+
+        static bool IsFullPath(string p)
+        {
+            try
+            {
+                if (p.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || p.IndexOfAny(new[] { '*', '?' }) >= 0) return false;
+                bool unc = p.StartsWith(@"\\");
+                bool drive = p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+                if (!unc && !drive) return false;
+                return p.IndexOf(':', 2) < 0 && Path.GetFullPath(p).Length > 0;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 更换根目录：改用根目录下的约定子目录（清空旧版的单独目录设置），并创建子目录。
+        /// 与当前根目录相同时保持原设置。路径非法或不可写时抛出异常，原设置不变；不移动任何已有文件。
+        /// </summary>
+        public void ChangeRootDir(string dir)
+        {
+            dir = (dir ?? "").Trim();
+            if (!IsFullPath(dir)) throw new InvalidOperationException("发票根目录路径无效，请填写完整路径（如 D:\\发票）：" + dir);
+            if (SameDir(dir, RootDir)) return;
+            string root = RootDir, inv = InvoiceDir, exp = ExportDir, arc = ArchiveDir;
+            RootDir = dir; InvoiceDir = ExportDir = ArchiveDir = "";
+            try { EnsureSubDirs(); }
+            catch { RootDir = root; InvoiceDir = inv; ExportDir = exp; ArchiveDir = arc; throw; }
+        }
+
+        /// <summary>按需创建根目录及发票库 / 导出 / 下载暂存目录，并确认可写；失败时抛出带原因的异常。</summary>
+        public void EnsureSubDirs()
+        {
+            if (RootDir.Length == 0) throw new InvalidOperationException("请先选择发票根目录。");
+            EnsureWritable("发票根目录", RootDir);
+            EnsureWritable(LibraryFolder + "目录", EffectiveArchiveDir);
+            EnsureWritable(ExportFolder + "目录", EffectiveExportDir);
+            EnsureWritable(StagingFolder + "目录", StagingDir);
+        }
+
+        static void EnsureWritable(string label, string dir)
+        {
+            if (!IsFullPath(dir)) throw new InvalidOperationException(label + "路径无效：" + dir);
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".piaomate_" + Guid.NewGuid().ToString("N") + ".tmp");
+                using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)) { }
+            }
+            catch (Exception ex) { throw new InvalidOperationException(label + "无法创建或不可写：" + dir + "\n原因：" + ex.Message, ex); }
+        }
+
+        /// <summary>旧版配置只有单独的目录时推导根目录；原有路径继续生效，不创建、不移动任何文件。</summary>
+        void MigrateLegacyDirs()
+        {
+            if (RootDir.Length > 0) return;
+            string root = new[] { ExportDir, ArchiveDir, InvoiceDir }.FirstOrDefault(IsFullPath);
+            if (root == null) return;
+            // 旧版未单独设置整理目录时用的是 导出目录\发票整理，固定下来避免改变
+            if (ArchiveDir.Length == 0 && ExportDir.Length > 0) ArchiveDir = Under(ExportDir, "发票整理");
+            RootDir = root;
         }
         public bool Recurse = true;
         public bool DateEnabled = false;
@@ -111,6 +236,7 @@ namespace PiaoMate
                     if (i > 0) d[trimmed.Substring(0, i).Trim()] = trimmed.Substring(i + 1).Trim();
                 }
                 string v;
+                if (d.TryGetValue("RootDir", out v)) s.RootDir = v;
                 if (d.TryGetValue("InvoiceDir", out v)) s.InvoiceDir = v;
                 if (d.TryGetValue("ExportDir", out v)) s.ExportDir = v;
                 if (d.TryGetValue("ArchiveDir", out v)) s.ArchiveDir = v;
@@ -144,6 +270,7 @@ namespace PiaoMate
                 if (d.TryGetValue("MainColOrder", out v)) s.MainColOrder = v;
                 if (d.TryGetValue("AutoDeleteAfterOrganize", out v)) s.AutoDeleteAfterOrganize = v != "0";
                 if (d.TryGetValue("AutoDeletePromptYear", out v) && int.TryParse(v, out n) && n >= 0) s.AutoDeletePromptYear = n;
+                s.MigrateLegacyDirs();
             }
             catch { }
             return s;
@@ -154,6 +281,8 @@ namespace PiaoMate
         public void Save(string path = null)
         {
             var sb = new StringBuilder();
+            sb.AppendLine("# 发票根目录，其下为 发票库 / 导出 / 下载暂存；后三项非空时优先（旧版配置保留）");
+            sb.AppendLine("RootDir=" + CleanLine(RootDir));
             sb.AppendLine("InvoiceDir=" + CleanLine(InvoiceDir));
             sb.AppendLine("ExportDir=" + CleanLine(ExportDir));
             sb.AppendLine("ArchiveDir=" + CleanLine(ArchiveDir));

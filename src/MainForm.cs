@@ -25,7 +25,9 @@ namespace PiaoMate
         Label lblCName, lblCTax;
         Action fitFilter;
         bool prevCustom;
-        TextBox txtDir, txtOut, txtTarget, txtCName, txtCTax;
+        TextBox txtRoot, txtTarget, txtCName, txtCTax;
+        Label lblDirs;
+        readonly ToolTip dirTip = new ToolTip();
         CheckBox chkRecurse, chkDate;
         DateTimePicker dtFrom, dtTo;
         ComboBox cmbCompany;
@@ -50,7 +52,11 @@ namespace PiaoMate
             StartPosition = FormStartPosition.CenterScreen;
             BuildUi();
             LoadToUi();
-            Shown += (s, e) => { if (Directory.Exists(txtDir.Text)) Scan(); };
+            Shown += (s, e) =>
+            {
+                if (cfg.RootDir.Length > 0 || Directory.Exists(cfg.EffectiveInvoiceDir)) Scan();
+                else lblStatus.Text = "请先选择发票根目录。";
+            };
             FormClosing += (s, e) => { if (scanCts != null) scanCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { cfg.WinW = ClientSize.Width; cfg.WinH = ClientSize.Height; } cfg.Save(); };
         }
 
@@ -62,6 +68,7 @@ namespace PiaoMate
                 scanCts.Dispose();
                 scanCts = null;
             }
+            if (disposing) dirTip.Dispose();
             base.Dispose(disposing);
         }
 
@@ -81,11 +88,11 @@ namespace PiaoMate
 
             // 功能入口：整理发票 / 下载发票 / 导入导出记录（独立窗口）
             var tools = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6, 2, 6, 2) };
-            var tbOrganize = new ToolStripButton("整理发票") { ToolTipText = "按 抬头_税号 分类整理发票目录中的 PDF" };
+            var tbOrganize = new ToolStripButton("整理发票") { ToolTipText = "把 PDF 发票按 抬头_税号 归档到发票库" };
             var tbDownload = new ToolStripButton("下载发票") { ToolTipText = "通过链接 / 二维码截图下载发票，并自动整理" };
             var tbHistory = new ToolStripButton("导入导出记录") { ToolTipText = "查看最近 14 个月的发票导入与导出记录" };
-            tbOrganize.Click += (s, e) => OpenTool(new OrganizeForm(cfg, txtDir.Text.Trim(), history));
-            tbDownload.Click += (s, e) => OpenTool(new DownloadForm(cfg, history));
+            tbOrganize.Click += (s, e) => OpenTool(() => new OrganizeForm(cfg, cfg.OrganizeSourceDir, history));
+            tbDownload.Click += (s, e) => OpenTool(() => new DownloadForm(cfg, history));
             tbHistory.Click += (s, e) => { using (var hf = new HistoryForm(history)) hf.ShowDialog(this); };
             tools.Items.Add(new ToolStripLabel("凑金额导出（本页）"));
             tools.Items.Add(new ToolStripSeparator());
@@ -110,17 +117,16 @@ namespace PiaoMate
             t1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             t1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             t1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            txtDir = new TextBox { Dock = DockStyle.Fill };
-            txtOut = new TextBox { Dock = DockStyle.Fill };
+            txtRoot = new TextBox { Dock = DockStyle.Fill };
             var b1 = new Button { Text = "浏览…", AutoSize = true };
-            var b2 = new Button { Text = "浏览…", AutoSize = true };
             btnScan = new Button { Text = "扫描/刷新", AutoSize = true };
             chkRecurse = new CheckBox { Text = "含子文件夹", AutoSize = true, Anchor = AnchorStyles.Left };
-            b1.Click += (s, e) => Browse(txtDir);
-            b2.Click += (s, e) => Browse(txtOut);
-            btnScan.Click += (s, e) => Scan();
-            t1.Controls.Add(L("发票目录："), 0, 0); t1.Controls.Add(txtDir, 1, 0); t1.Controls.Add(b1, 2, 0); t1.Controls.Add(btnScan, 3, 0); t1.Controls.Add(chkRecurse, 4, 0);
-            t1.Controls.Add(L("导出目录："), 0, 1); t1.Controls.Add(txtOut, 1, 1); t1.Controls.Add(b2, 2, 1);
+            b1.Click += (s, e) => BrowseRoot();
+            btnScan.Click += (s, e) => { if (CommitRoot()) Scan(); };
+            txtRoot.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; if (CommitRoot()) Scan(); } };
+            lblDirs = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = SystemColors.GrayText };
+            t1.Controls.Add(L("发票根目录："), 0, 0); t1.Controls.Add(txtRoot, 1, 0); t1.Controls.Add(b1, 2, 0); t1.Controls.Add(btnScan, 3, 0); t1.Controls.Add(chkRecurse, 4, 0);
+            t1.Controls.Add(lblDirs, 1, 1); t1.SetColumnSpan(lblDirs, 4);
             g1.Controls.Add(t1);
             root.Controls.Add(g1, 0, 0);
 
@@ -218,15 +224,18 @@ namespace PiaoMate
             root.Controls.Add(bottom, 0, 4);
         }
 
-        void OpenTool(Form f)
+        void OpenTool(Func<Form> create)
         {
+            string oldRoot = cfg.RootDir;
+            if (!CommitRoot() || !EnsureDirs()) return;
+            bool rootChanged = !Settings.SameDir(oldRoot, cfg.RootDir);
             SaveFromUi();
-            using (f)
+            using (var f = create())
             {
                 f.ShowDialog(this);
                 cfg.Save();
                 bool changed = (f is OrganizeForm && ((OrganizeForm)f).Changed) || (f is DownloadForm && ((DownloadForm)f).Changed);
-                if (changed && Directory.Exists(txtDir.Text.Trim())) Scan();
+                if (changed || rootChanged) Scan();
             }
         }
 
@@ -242,18 +251,57 @@ namespace PiaoMate
             MessageBox.Show(this, "复制失败，剪贴板被其他程序占用。", Text);
         }
 
-        void Browse(TextBox box)
+        // ---------- 发票根目录 ----------
+        void BrowseRoot()
         {
-            string p = FolderPicker.Pick(this, box.Text.Trim(), box == txtDir ? "选择发票目录" : "选择导出目录");
+            string p = FolderPicker.Pick(this, txtRoot.Text.Trim(), "选择发票根目录");
             if (p == null) return;
-            box.Text = p;
-            if (box == txtDir) Scan();
+            txtRoot.Text = p;
+            if (CommitRoot()) Scan();
+        }
+
+        /// <summary>应用输入框中的根目录；无效或不可写时提示并还原，返回 false。</summary>
+        bool CommitRoot()
+        {
+            string t = txtRoot.Text.Trim();
+            if (t.Length == 0 || Settings.SameDir(t, cfg.RootDir)) { txtRoot.Text = cfg.RootDir; return true; }
+            try { cfg.ChangeRootDir(t); }
+            catch (Exception ex)
+            {
+                txtRoot.Text = cfg.RootDir;
+                MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            // 旧列表属于原来的目录，清掉以免被导出到新位置
+            if (scanCts != null) scanCts.Cancel();
+            bar.Visible = false; btnScan.Enabled = true;
+            all.Clear(); Refilter();
+            ShowDirs();
+            SaveFromUi(); cfg.Save();
+            return true;
+        }
+
+        bool EnsureDirs()
+        {
+            try { cfg.EnsureSubDirs(); return true; }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); return false; }
+        }
+
+        void ShowDirs()
+        {
+            txtRoot.Text = cfg.RootDir;
+            string text = cfg.RootDir.Length == 0
+                ? "选择后自动创建子目录：" + Settings.LibraryFolder + " / " + Settings.ExportFolder + " / " + Settings.StagingFolder
+                : "扫描：" + cfg.EffectiveInvoiceDir + "    导出到：" + cfg.EffectiveExportDir;
+            lblDirs.Text = text;
+            dirTip.SetToolTip(lblDirs, cfg.RootDir.Length == 0 ? text
+                : "扫描：" + cfg.EffectiveInvoiceDir + "\n导出到：" + cfg.EffectiveExportDir + "\n发票库：" + cfg.EffectiveArchiveDir);
         }
 
         void LoadToUi()
         {
             suppress = true;
-            txtDir.Text = cfg.InvoiceDir; txtOut.Text = cfg.ExportDir; chkRecurse.Checked = cfg.Recurse;
+            ShowDirs(); chkRecurse.Checked = cfg.Recurse;
             chkDate.Checked = cfg.DateEnabled; dtFrom.Value = cfg.DateFrom; dtTo.Value = cfg.DateTo;
             int ci = 0;
             if (cfg.CompanyChoice == "custom") ci = cfg.Companies.Count + 1;
@@ -266,7 +314,7 @@ namespace PiaoMate
 
         void SaveFromUi()
         {
-            cfg.InvoiceDir = txtDir.Text.Trim(); cfg.ExportDir = txtOut.Text.Trim(); cfg.Recurse = chkRecurse.Checked;
+            cfg.Recurse = chkRecurse.Checked;
             cfg.DateEnabled = chkDate.Checked; cfg.DateFrom = dtFrom.Value.Date; cfg.DateTo = dtTo.Value.Date;
             int sc = cmbCompany.SelectedIndex;
             cfg.CompanyChoice = sc <= 0 ? "" : (sc > cfg.Companies.Count ? "custom" : cfg.Companies[sc - 1].Value); if (prevCustom) { cfg.CustomName = txtCName.Text.Trim(); cfg.CustomTaxId = txtCTax.Text.Trim(); }
@@ -322,8 +370,14 @@ namespace PiaoMate
         // ---------- 扫描 ----------
         async void Scan()
         {
-            string dir = txtDir.Text.Trim();
-            if (!Directory.Exists(dir)) { MessageBox.Show(this, "请先选择有效的发票目录。", Text); return; }
+            // 子目录建不出来时仍允许只读扫描已有的发票目录
+            bool ready = EnsureDirs();
+            string dir = cfg.EffectiveInvoiceDir;
+            if (!Directory.Exists(dir))
+            {
+                if (ready) MessageBox.Show(this, "发票目录不存在：" + dir, Text);
+                return;
+            }
             if (scanCts != null) { scanCts.Cancel(); scanCts.Dispose(); }
             var cts = scanCts = new CancellationTokenSource();
             bool recurse = chkRecurse.Checked;
@@ -332,7 +386,7 @@ namespace PiaoMate
             var results = new List<Invoice>();
             try
             {
-                var files = await Task.Run(() => EnumeratePdfs(dir, recurse));
+                var files = await Task.Run(() => EnumeratePdfs(dir, recurse).Where(f => !cfg.IsManagedOutput(f, dir)).ToList());
                 bar.Maximum = Math.Max(1, files.Count);
                 int done = 0;
                 var bag = new System.Collections.Concurrent.ConcurrentBag<Invoice>();
@@ -361,6 +415,7 @@ namespace PiaoMate
             Refilter();
             int bad = all.Count(i => !i.Ok);
             if (bad > 0) lblStatus.Text += "    （" + bad + " 个 PDF 无法识别，已灰色显示）";
+            if (all.Count == 0) lblStatus.Text = "发票目录中还没有 PDF，可用顶部的「整理发票」或「下载发票」添加。";
         }
 
         internal static List<string> EnumeratePdfs(string dir, bool recurse)
@@ -607,10 +662,13 @@ namespace PiaoMate
         // ---------- 导出 ----------
         void DoExport()
         {
+            string oldRoot = cfg.RootDir;
+            if (!CommitRoot()) return;
+            if (!Settings.SameDir(oldRoot, cfg.RootDir)) { Scan(); return; }
             var sel = Selected();
             if (sel.Count == 0) { MessageBox.Show(this, "请先勾选要导出的发票。", Text); return; }
-            string outDir = txtOut.Text.Trim();
-            if (outDir.Length == 0) { MessageBox.Show(this, "请先设置导出目录。", Text); return; }
+            if (!EnsureDirs()) return;
+            string outDir = cfg.EffectiveExportDir;
 
             history.ReloadIfChanged();
             // 1. 拦截已有导出记录的发票
@@ -657,11 +715,10 @@ namespace PiaoMate
             }
 
             decimal sum = sel.Sum(i => i.Amount);
-            if (MessageBox.Show(this, "将把 " + sel.Count + " 张发票（合计 " + sum.ToString("F2", CultureInfo.InvariantCulture) + " 元）移动到导出目录，是否继续？",
+            if (MessageBox.Show(this, "将把 " + sel.Count + " 张发票（合计 " + sum.ToString("F2", CultureInfo.InvariantCulture) + " 元）移动到导出目录：\n" + outDir + "\n\n是否继续？",
                 Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             try
             {
-                Directory.CreateDirectory(outDir);
                 DateTime now = DateTime.Now;
                 var originalPaths = sel.ToDictionary(i => i, i => i.Path);
                 string dest;

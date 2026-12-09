@@ -120,6 +120,7 @@ static class T
         Eq(true, OrganizeForm.ShouldPromptAutoDelete(s2, 2027), "跨年重新提示");
         File.Delete(cp);
 
+        RootDirTests(f1);
         ColumnOrderTests();
         DialogLayoutTests();
         HistoryAndDedupTests(f1, f2);
@@ -147,6 +148,124 @@ static class T
             Eq(true, inv.Ok && inv.Amount > 0 && inv.BuyerName.Length > 0 && inv.BuyerTaxId.Length > 0 && inv.Date.HasValue,
                "本地真实样例可识别：" + Path.GetFileName(f) + (inv.Ok ? "" : "（" + inv.Error + "）"));
         }
+    }
+
+    static string Error(Action act)
+    {
+        try { act(); return ""; }
+        catch (InvalidOperationException ex) { return ex.Message; }
+    }
+
+    /// <summary>单一发票根目录：子目录派生、旧配置兼容、按需创建与错误提示。</summary>
+    static void RootDirTests(string f1)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_root_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string cp = Path.Combine(tmp, "cfg.txt");
+
+            // 新配置：由 RootDir 派生
+            string root = Path.Combine(tmp, "根");
+            new Settings { RootDir = root }.Save(cp);
+            var s = Settings.Load(cp);
+            Eq(root, s.RootDir, "RootDir 读写");
+            Eq(Path.Combine(root, "发票库"), s.EffectiveArchiveDir, "派生发票库");
+            Eq(Path.Combine(root, "导出"), s.EffectiveExportDir, "派生导出");
+            Eq(Path.Combine(root, "下载暂存"), s.StagingDir, "派生下载暂存");
+            Eq(s.EffectiveArchiveDir, s.EffectiveInvoiceDir, "发票目录默认指向发票库");
+            Eq(root, s.OrganizeSourceDir, "待整理目录默认为根目录");
+            Eq(s.StagingDir, s.StagingOrTemp("x"), "暂存优先用根目录");
+            Eq(Path.Combine(Path.GetTempPath(), "x"), new Settings().StagingOrTemp("x"), "无根目录时暂存用临时目录");
+            Eq(true, s.IsManagedOutput(Path.Combine(root, "导出", "a.pdf"), root) && s.IsManagedOutput(Path.Combine(root, "下载暂存", "a.pdf"), root), "扫描跳过导出和暂存");
+            Eq(false, s.IsManagedOutput(Path.Combine(root, "导出", "a.pdf"), Path.Combine(root, "导出")), "直接扫描导出目录时不跳过");
+            Eq(false, s.IsManagedOutput(Path.Combine(root, "导出备份", "a.pdf"), root), "同名前缀目录不误跳过");
+
+            // 按需创建
+            Eq(false, Directory.Exists(root), "加载和读取不创建目录");
+            s.EnsureSubDirs();
+            Eq(true, new[] { "发票库", "导出", "下载暂存" }.All(n => Directory.Exists(Path.Combine(root, n))), "EnsureSubDirs 创建子目录");
+            Eq(0, Directory.GetFiles(root, "*", SearchOption.AllDirectories).Length, "写权限探测不留文件");
+            s.EnsureSubDirs();
+
+            // 旧三目录配置
+            string inv = Path.Combine(tmp, "旧发票"), exp = Path.Combine(tmp, "旧导出"), arc = Path.Combine(tmp, "旧归档");
+            Directory.CreateDirectory(inv); string kept = Path.Combine(inv, "a.pdf"); File.Copy(f1, kept);
+            File.WriteAllText(cp, "InvoiceDir=" + inv + "\r\nExportDir=" + exp + "\r\nArchiveDir=" + arc + "\r\nPhone=1\r\n");
+            var old = Settings.Load(cp);
+            Eq(exp, old.RootDir, "旧配置推导 RootDir");
+            Eq(inv, old.EffectiveInvoiceDir, "旧发票目录生效");
+            Eq(exp, old.EffectiveExportDir, "旧导出目录生效");
+            Eq(arc, old.EffectiveArchiveDir, "旧整理目录生效");
+            Eq(inv, old.OrganizeSourceDir, "旧发票目录作为待整理目录");
+            old.Save(cp); var again = Settings.Load(cp);
+            Eq(string.Join("|", exp, inv, exp, arc, "1"), string.Join("|", again.RootDir, again.InvoiceDir, again.ExportDir, again.ArchiveDir, again.Phone), "旧配置保存重载不丢");
+            again.ChangeRootDir(exp + "\\");
+            Eq(inv, again.InvoiceDir, "选择同一根目录保持旧路径");
+            again.EnsureSubDirs();
+            Eq(true, File.Exists(kept) && Directory.GetFiles(inv).Length == 1, "迁移不移动已有文件");
+
+            // 旧版未设整理目录：沿用 导出目录\发票整理
+            File.WriteAllText(cp, "ExportDir=" + exp + "\r\n");
+            var onlyExp = Settings.Load(cp);
+            Eq(Path.Combine(exp, "发票整理"), onlyExp.EffectiveArchiveDir, "旧默认整理目录不变");
+            Eq("", onlyExp.OrganizeSourceDir, "根目录即导出目录时不默认整理它");
+            File.WriteAllText(cp, "InvoiceDir=" + inv + "\r\n");
+            var onlyInv = Settings.Load(cp);
+            Eq(inv, onlyInv.RootDir, "只有发票目录时以它为根");
+            Eq(inv, onlyInv.EffectiveInvoiceDir, "只有发票目录时仍扫描它");
+            Eq(Path.Combine(inv, "导出"), onlyInv.EffectiveExportDir, "未设导出目录时派生");
+            File.WriteAllText(cp, "ArchiveDir=" + arc + "\r\n");
+            var onlyArc = Settings.Load(cp);
+            Eq(arc, onlyArc.EffectiveArchiveDir, "只有整理目录时保持");
+            Eq(arc, onlyArc.EffectiveInvoiceDir, "无发票目录时扫描发票库");
+
+            // 主动更换根目录
+            string root2 = Path.Combine(tmp, "新根");
+            again.ChangeRootDir(root2);
+            Eq(Path.Combine(root2, "发票库"), again.EffectiveInvoiceDir, "换根后发票目录");
+            Eq(Path.Combine(root2, "导出"), again.EffectiveExportDir, "换根后导出目录");
+            Eq(Path.Combine(root2, "发票库"), again.EffectiveArchiveDir, "换根后发票库");
+            Eq(true, Directory.Exists(again.StagingDir) && File.Exists(kept), "换根创建子目录且不移动文件");
+
+            // 错误：未设置、非法路径、无法创建、不可写
+            Eq(true, Error(() => new Settings().EnsureSubDirs()).Contains("请先选择发票根目录"), "未设置根目录提示");
+            Eq(true, Error(() => new Settings { RootDir = "相对路径" }.EnsureSubDirs()).Contains("路径无效"), "相对路径提示");
+            Eq(true, Error(() => again.ChangeRootDir(@"D:\a|b")).Contains("路径无效"), "非法字符提示");
+            string file = Path.Combine(tmp, "是个文件"); File.WriteAllText(file, "x");
+            Eq(true, Error(() => again.ChangeRootDir(file)).Contains("无法创建或不可写：" + file), "根目录无法创建提示");
+            Eq(root2, again.RootDir, "更换失败保持原根目录");
+
+            string locked = Path.Combine(tmp, "只读");
+            var di = Directory.CreateDirectory(locked);
+            var deny = new System.Security.AccessControl.FileSystemAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,
+                System.Security.AccessControl.FileSystemRights.CreateFiles | System.Security.AccessControl.FileSystemRights.CreateDirectories,
+                System.Security.AccessControl.AccessControlType.Deny);
+            var acl = di.GetAccessControl(); acl.AddAccessRule(deny); di.SetAccessControl(acl);
+            try
+            {
+                Eq(true, Error(() => new Settings { RootDir = locked }.EnsureSubDirs()).Contains("发票根目录无法创建或不可写：" + locked), "根目录不可写提示");
+                var keep = Settings.Load(cp);
+                Error(() => keep.ChangeRootDir(locked));
+                Eq(arc, keep.ArchiveDir, "更换到不可写目录不丢旧配置");
+            }
+            finally { acl = di.GetAccessControl(); acl.RemoveAccessRule(deny); di.SetAccessControl(acl); }
+
+            // 子窗体只读展示发票库，关闭不改目录配置
+            var hist = new InvoiceHistory(Path.Combine(tmp, "h.tsv"));
+            var cfg = new Settings { RootDir = root };
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            foreach (var form in new Form[] { new OrganizeForm(cfg, "", hist), new DownloadForm(cfg, hist) })
+                using (form)
+                {
+                    form.Show();
+                    var dst = (TextBox)form.GetType().GetField("txtDst", flags).GetValue(form);
+                    Eq(true, dst.ReadOnly && dst.Text == cfg.EffectiveArchiveDir, form.Text + "只读展示发票库");
+                    form.Close();
+                }
+            Eq("||", cfg.InvoiceDir + "|" + cfg.ExportDir + "|" + cfg.ArchiveDir, "子窗体不写入单独目录");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
     }
 
     /// <summary>内置公司列表（内部版 internal\companies.txt 的格式）。</summary>

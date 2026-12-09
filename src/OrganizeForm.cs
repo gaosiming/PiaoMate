@@ -44,12 +44,7 @@ namespace PiaoMate
             txtDst.Text = cfg.EffectiveArchiveDir;
             chkRecurse.Checked = cfg.Recurse;
             Shown += (s, e) => { if (Directory.Exists(txtSrc.Text.Trim())) Scan(); };
-            FormClosing += (s, e) =>
-            {
-                if (busy) { e.Cancel = true; return; }
-                string d = txtDst.Text.Trim();
-                cfg.ArchiveDir = string.Equals(d, Path.Combine(cfg.ExportDir, "发票整理"), StringComparison.OrdinalIgnoreCase) && cfg.ExportDir.Length > 0 ? "" : d;
-            };
+            FormClosing += (s, e) => { if (busy) e.Cancel = true; };
         }
 
         static Label L(string t) { return new Label { Text = t, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 6, 3, 3) }; }
@@ -69,19 +64,16 @@ namespace PiaoMate
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int i = 0; i < 3; i++) t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             txtSrc = new TextBox { Dock = DockStyle.Fill };
-            txtDst = new TextBox { Dock = DockStyle.Fill };
+            txtDst = new TextBox { Dock = DockStyle.Fill, ReadOnly = true };
             var b1 = new Button { Text = "浏览…", AutoSize = true };
-            var b2 = new Button { Text = "浏览…", AutoSize = true };
             var bOpen = new Button { Text = "打开", AutoSize = true };
             btnScan = new Button { Text = "扫描", AutoSize = true };
             chkRecurse = new CheckBox { Text = "含子文件夹", AutoSize = true, Anchor = AnchorStyles.Left };
             b1.Click += (s, e) => { var p = FolderPicker.Pick(this, txtSrc.Text.Trim(), "选择要整理的发票目录"); if (p != null) { txtSrc.Text = p; Scan(); } };
-            b2.Click += (s, e) => { var p = FolderPicker.Pick(this, txtDst.Text.Trim(), "选择整理后存放的目录"); if (p != null) { txtDst.Text = p; RefreshPreview(); } };
             bOpen.Click += (s, e) => OpenDir(txtDst.Text.Trim());
             btnScan.Click += (s, e) => Scan();
-            txtDst.Leave += (s, e) => RefreshPreview();
-            t.Controls.Add(L("发票目录："), 0, 0); t.Controls.Add(txtSrc, 1, 0); t.Controls.Add(b1, 2, 0); t.Controls.Add(btnScan, 3, 0); t.Controls.Add(chkRecurse, 4, 0);
-            t.Controls.Add(L("整理到："), 0, 1); t.Controls.Add(txtDst, 1, 1); t.Controls.Add(b2, 2, 1); t.Controls.Add(bOpen, 3, 1);
+            t.Controls.Add(L("待整理目录："), 0, 0); t.Controls.Add(txtSrc, 1, 0); t.Controls.Add(b1, 2, 0); t.Controls.Add(btnScan, 3, 0); t.Controls.Add(chkRecurse, 4, 0);
+            t.Controls.Add(L("发票库："), 0, 1); t.Controls.Add(txtDst, 1, 1); t.Controls.Add(bOpen, 2, 1);
             root.Controls.Add(t, 0, 0);
 
             var help = new Label
@@ -138,33 +130,24 @@ namespace PiaoMate
             root.Controls.Add(bottom, 0, 3);
         }
 
-        static void OpenDir(string d)
+        void OpenDir(string d)
         {
             if (Directory.Exists(d)) Process.Start("explorer.exe", "\"" + d + "\"");
-        }
-
-        static bool IsUnder(string path, string dir)
-        {
-            if (string.IsNullOrEmpty(dir)) return false;
-            try
-            {
-                string p = Path.GetFullPath(path), d = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
-                return p.StartsWith(d, StringComparison.OrdinalIgnoreCase);
-            }
-            catch { return false; }
+            else MessageBox.Show(this, "发票库目录还不存在，整理后会自动创建。", Text);
         }
 
         async void Scan()
         {
             if (busy) return;
             string dir = txtSrc.Text.Trim(), dst = txtDst.Text.Trim();
-            if (!Directory.Exists(dir)) { MessageBox.Show(this, "请先选择有效的发票目录。", Text); return; }
+            if (!Directory.Exists(dir)) { MessageBox.Show(this, "请先选择有效的待整理目录。", Text); return; }
             SetBusy(true, "正在扫描…");
             try
             {
                 bool rec = chkRecurse.Checked;
-                // 整理目录本身不参与扫描，避免重复整理
-                var files = await Task.Run(() => MainForm.EnumeratePdfs(dir, rec).Where(f => !IsUnder(f, dst)).ToList());
+                // 发票库本身不参与扫描，避免重复整理；导出和下载暂存目录也跳过
+                var files = await Task.Run(() => MainForm.EnumeratePdfs(dir, rec)
+                    .Where(f => !Settings.IsSameOrUnder(f, dst) && !cfg.IsManagedOutput(f, dir)).ToList());
                 bar.Maximum = Math.Max(1, files.Count); bar.Value = 0;
                 int done = 0;
                 var bag = new System.Collections.Concurrent.ConcurrentBag<Invoice>();
@@ -273,11 +256,6 @@ namespace PiaoMate
             catch { MessageBox.Show(this, "复制失败，剪贴板被其他程序占用。", Text); }
         }
 
-        void RefreshPreview()
-        {
-            if (lastResult.Count == 0) Fill(null);
-        }
-
         void ToggleAll()
         {
             history.ReloadIfChanged();
@@ -378,7 +356,7 @@ namespace PiaoMate
             var sel = invoices.Where(i => i.Checked && i.Ok).ToList();
             if (sel.Count == 0) { MessageBox.Show(this, "请先勾选要整理的发票。", Text); return; }
             string dst = txtDst.Text.Trim();
-            if (dst.Length == 0) { MessageBox.Show(this, "请先设置「整理到」目录。", Text); return; }
+            if (dst.Length == 0) { MessageBox.Show(this, "请先在主窗口选择发票根目录。", Text); return; }
             if (MessageBox.Show(this, "将把 " + sel.Count + " 张发票按抬头分类整理到：\n" + dst + "\n\n是否继续？", Text,
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             SetBusy(true, "正在整理…");
