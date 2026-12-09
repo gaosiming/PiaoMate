@@ -42,6 +42,14 @@ namespace PiaoMate
         ProgressBar bar;
         CancellationTokenSource scanCts;
         CancellationTokenSource importCts;
+        // 根目录初始化扫描（与列表扫描、导入互不影响，使用独立的进度行）
+        Label lblRootScan;
+        ProgressBar rootScanBar;
+        Button btnCancelRootScan;
+        CancellationTokenSource rootScanCts;
+        string rootScanDir = "";
+        /// <summary>扫描到历史发票后是否导入整理（默认弹窗询问；测试时替换）。</summary>
+        internal Func<RootScanResult, bool> ConfirmRootImport;
 
         public MainForm() : this(Settings.Load(), InvoiceHistory.Default) { }
 
@@ -62,12 +70,14 @@ namespace PiaoMate
             BuildUi();
             AttachDropHandlers(this);
             LoadToUi();
+            ConfirmRootImport = AskRootImport;
             Shown += (s, e) =>
             {
                 if (this.cfg.RootDir.Length > 0 || Directory.Exists(this.cfg.EffectiveInvoiceDir)) Scan();
                 else lblStatus.Text = "请先选择发票根目录。";
+                StartRootScan();
             };
-            FormClosing += (s, e) => { if (scanCts != null) scanCts.Cancel(); if (importCts != null) importCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { this.cfg.WinW = ClientSize.Width; this.cfg.WinH = ClientSize.Height; } this.cfg.Save(); };
+            FormClosing += (s, e) => { CancelRootScan(); if (scanCts != null) scanCts.Cancel(); if (importCts != null) importCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { this.cfg.WinW = ClientSize.Width; this.cfg.WinH = ClientSize.Height; } this.cfg.Save(); };
         }
 
         protected override void Dispose(bool disposing)
@@ -78,6 +88,7 @@ namespace PiaoMate
                 scanCts.Dispose();
                 scanCts = null;
             }
+            if (disposing) CancelRootScan();
             if (disposing && importCts != null)
             {
                 importCts.Cancel();
@@ -139,8 +150,8 @@ namespace PiaoMate
             btnScan = new Button { Text = "扫描/刷新", AutoSize = true };
             chkRecurse = new CheckBox { Text = "含子文件夹", AutoSize = true, Anchor = AnchorStyles.Left };
             b1.Click += (s, e) => BrowseRoot();
-            btnScan.Click += (s, e) => { if (CommitRoot()) Scan(); };
-            txtRoot.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; if (CommitRoot()) Scan(); } };
+            btnScan.Click += (s, e) => ScanFromInput();
+            txtRoot.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ScanFromInput(); } };
             lblDirs = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = SystemColors.GrayText };
             t1.Controls.Add(L("发票根目录："), 0, 0); t1.Controls.Add(txtRoot, 1, 0); t1.Controls.Add(b1, 2, 0); t1.Controls.Add(btnScan, 3, 0); t1.Controls.Add(chkRecurse, 4, 0);
             t1.Controls.Add(lblDirs, 1, 1); t1.SetColumnSpan(lblDirs, 4);
@@ -272,7 +283,16 @@ namespace PiaoMate
             bar = new ProgressBar { Dock = DockStyle.Fill, Visible = false };
             btnExport = new Button { Text = "导出所选并打开目录", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
             btnExport.Click += (s, e) => DoExport();
-            bottom.Controls.Add(lblStatus, 0, 0); bottom.Controls.Add(bar, 1, 0); bottom.Controls.Add(btnExport, 2, 0);
+            lblRootScan = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Visible = false };
+            rootScanBar = new ProgressBar { Dock = DockStyle.Fill, Visible = false };
+            btnCancelRootScan = new Button { Text = "取消扫描", AutoSize = true, Anchor = AnchorStyles.Right, Visible = false };
+            btnCancelRootScan.Click += (s, e) =>
+            {
+                CancelRootScan();
+                lblStatus.Text = "已取消查找历史发票，下次启动或点「扫描/刷新」时会再次查找。";
+            };
+            bottom.Controls.Add(lblRootScan, 0, 0); bottom.Controls.Add(rootScanBar, 1, 0); bottom.Controls.Add(btnCancelRootScan, 2, 0);
+            bottom.Controls.Add(lblStatus, 0, 1); bottom.Controls.Add(bar, 1, 1); bottom.Controls.Add(btnExport, 2, 1);
             root.Controls.Add(bottom, 0, 5);
         }
 
@@ -378,12 +398,28 @@ namespace PiaoMate
                 lblStatus.Text = "没有可导入的文件、图片或链接。";
                 return;
             }
+            string oldRoot = cfg.RootDir;
             if (!CommitRoot() || !EnsureDirs())
             {
                 if (input.Image != null) input.Image.Dispose();
                 return;
             }
+            bool rootChanged = !Settings.SameDir(oldRoot, cfg.RootDir);
 
+            try
+            {
+                await RunImport(
+                    (importer, ct) => importer.ImportClipboard(input, ct),
+                    summary => MainImporter.RecycleVerifiedSources(summary.LocalOrganized, cfg.RootDir,
+                        c => ConfirmRecycle(c, "发票根目录之外"), Organizer.RecycleBin));
+            }
+            finally { if (input.Image != null) input.Image.Dispose(); }
+            if (rootChanged && !IsDisposed) StartRootScan();
+        }
+
+        /// <summary>统一导入流程：后台导入 → 询问回收原文件 → 刷新列表 → 汇总 → 打开开票页。</summary>
+        async Task RunImport(Func<MainImporter, CancellationToken, Task<ImportSummary>> import, Func<ImportSummary, int> recycle)
+        {
             importing = true;
             if (importCts != null) { importCts.Cancel(); importCts.Dispose(); }
             var cts = importCts = new CancellationTokenSource();
@@ -396,7 +432,7 @@ namespace PiaoMate
                 summary = await Task.Run(async () =>
                 {
                     using (var importer = new MainImporter(cfg, history))
-                        return await importer.ImportClipboard(input, cts.Token).ConfigureAwait(false);
+                        return await import(importer, cts.Token).ConfigureAwait(false);
                 }, cts.Token);
             }
             catch (OperationCanceledException) { return; }
@@ -407,14 +443,13 @@ namespace PiaoMate
             }
             finally
             {
-                if (input.Image != null) input.Image.Dispose();
                 importing = false;
                 if (!IsDisposed) { bar.Style = ProgressBarStyle.Blocks; bar.Visible = false; }
             }
 
             if (IsDisposed || cts.IsCancellationRequested || summary == null) return;
 
-            int recycled = MainImporter.RecycleVerifiedSources(summary.LocalOrganized, cfg.RootDir, ConfirmRecycle, Organizer.RecycleBin);
+            int recycled = recycle(summary);
             lblStatus.Text = summary.FormatStatusLine(recycled);
             if (summary.HasAnyChange) Scan();
 
@@ -428,11 +463,11 @@ namespace PiaoMate
                 OpenIssueBrowserItems(summary.BrowserItems);
         }
 
-        bool ConfirmRecycle(IReadOnlyList<OrganizeItem> candidates)
+        bool ConfirmRecycle(IReadOnlyList<OrganizeItem> candidates, string where)
         {
             var preview = string.Join("\n", candidates.Take(10).Select(c => "  · " + c.Source))
                 + (candidates.Count > 10 ? "\n  ……等共 " + candidates.Count + " 个文件" : "");
-            string msg = "已将 " + candidates.Count + " 个发票文件校验无误并归档到发票库。\n\n以下原文件位于发票根目录之外，是否移入回收站？\n\n" + preview;
+            string msg = "已将 " + candidates.Count + " 个发票文件校验无误并归档到发票库。\n\n以下原文件位于" + where + "，是否移入回收站？\n\n" + preview;
             return MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
@@ -468,6 +503,7 @@ namespace PiaoMate
                 bool changed = (f is OrganizeForm && ((OrganizeForm)f).Changed) || (f is DownloadForm && ((DownloadForm)f).Changed);
                 if (changed || rootChanged) Scan();
             }
+            if (rootChanged) StartRootScan();
         }
 
         void CopyPaths()
@@ -488,7 +524,14 @@ namespace PiaoMate
             string p = FolderPicker.Pick(this, txtRoot.Text.Trim(), "选择发票根目录");
             if (p == null) return;
             txtRoot.Text = p;
-            if (CommitRoot()) Scan();
+            ScanFromInput();
+        }
+
+        void ScanFromInput()
+        {
+            if (!CommitRoot()) return;
+            Scan();
+            StartRootScan();
         }
 
         /// <summary>应用输入框中的根目录；无效或不可写时提示并还原，返回 false。</summary>
@@ -496,6 +539,12 @@ namespace PiaoMate
         {
             string t = txtRoot.Text.Trim();
             if (t.Length == 0 || Settings.SameDir(t, cfg.RootDir)) { txtRoot.Text = cfg.RootDir; return true; }
+            if (importing)
+            {
+                txtRoot.Text = cfg.RootDir;
+                MessageBox.Show(this, "正在导入发票，请完成后再更换发票根目录。", Text);
+                return false;
+            }
             try { cfg.ChangeRootDir(t); }
             catch (Exception ex)
             {
@@ -503,6 +552,7 @@ namespace PiaoMate
                 MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
+            CancelRootScan();
             // 旧列表属于原来的目录，清掉以免被导出到新位置
             if (scanCts != null) scanCts.Cancel();
             bar.Visible = false; btnScan.Enabled = true;
@@ -596,6 +646,85 @@ namespace PiaoMate
             txtCName.ReadOnly = txtCTax.ReadOnly = !custom;
             prevCustom = custom;
             suppress = was;
+        }
+
+        // ---------- 根目录初始化扫描 ----------
+        /// <summary>当前根目录还没做过初始化扫描时，后台查找发票库以外的发票，找到后询问是否导入整理。</summary>
+        async void StartRootScan()
+        {
+            if (IsDisposed || cfg.RootDir.Length == 0 || cfg.HasInitialScannedCurrentRoot || !Directory.Exists(cfg.RootDir)) return;
+            if (rootScanCts != null && Settings.SameDir(rootScanDir, cfg.RootDir)) return;
+            CancelRootScan();
+            var cts = rootScanCts = new CancellationTokenSource();
+            var token = cts.Token;
+            rootScanDir = cfg.RootDir;
+            try
+            {
+                lblRootScan.Text = "正在查找根目录中的历史发票…";
+                rootScanBar.Style = ProgressBarStyle.Marquee;
+                SetRootScanVisible(true);
+                var result = await RootScanner.ScanOutsideLibraryAsync(cfg, (done, total) =>
+                {
+                    if ((done % 5 != 0 && done != total) || token.IsCancellationRequested || !IsHandleCreated || IsDisposed) return;
+                    try { BeginInvoke((Action)(() => ShowRootScanProgress(token, done, total))); }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }, token);
+                token.ThrowIfCancellationRequested();
+                SetRootScanVisible(false);
+                // 有其他对话框打开或正在导入时先等着，避免弹窗叠加、同时改动文件
+                while (importing || !CanFocus) await Task.Delay(200, token);
+                token.ThrowIfCancellationRequested();
+
+                cfg.MarkInitialScanDone();
+                SaveFromUi(); cfg.Save();
+                if (result.Count == 0 || !ConfirmRootImport(result) || IsDisposed || !EnsureDirs()) return;
+                await RunImport(
+                    (importer, ct) => RootScanner.ImportAsync(importer, result, ct),
+                    summary => RootScanner.RecycleImportedSources(summary, cfg, c => ConfirmRecycle(c, "发票库之外")));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!IsDisposed) MessageBox.Show(this, "查找历史发票失败：" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                // 已被取消或被新的扫描取代时，进度行由对方负责
+                if (rootScanCts == cts) { rootScanCts = null; SetRootScanVisible(false); }
+                cts.Dispose();
+            }
+        }
+
+        void ShowRootScanProgress(CancellationToken token, int done, int total)
+        {
+            if (token.IsCancellationRequested || IsDisposed || !rootScanBar.Visible) return;
+            rootScanBar.Style = ProgressBarStyle.Blocks;
+            rootScanBar.Maximum = Math.Max(1, total);
+            rootScanBar.Value = Math.Min(rootScanBar.Maximum, done);
+            lblRootScan.Text = "正在查找历史发票 " + done + " / " + total;
+        }
+
+        void CancelRootScan()
+        {
+            var cts = rootScanCts;
+            if (cts == null) return;
+            rootScanCts = null;
+            cts.Cancel(); // 由 StartRootScan 释放
+            SetRootScanVisible(false);
+        }
+
+        void SetRootScanVisible(bool visible)
+        {
+            if (IsDisposed || lblRootScan == null || lblRootScan.IsDisposed) return;
+            lblRootScan.Visible = rootScanBar.Visible = btnCancelRootScan.Visible = visible;
+        }
+
+        bool AskRootImport(RootScanResult result)
+        {
+            string msg = result.FormatPromptSummary() + "\n\n是否导入整理？\n"
+                + "导入会按 抬头_税号 复制到发票库，之后再询问是否回收原文件；选「否」不做任何文件操作。";
+            return MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
         // ---------- 扫描 ----------
@@ -895,7 +1024,7 @@ namespace PiaoMate
         {
             string oldRoot = cfg.RootDir;
             if (!CommitRoot()) return;
-            if (!Settings.SameDir(oldRoot, cfg.RootDir)) { Scan(); return; }
+            if (!Settings.SameDir(oldRoot, cfg.RootDir)) { Scan(); StartRootScan(); return; }
             var sel = Selected();
             if (sel.Count == 0) { MessageBox.Show(this, "请先勾选要导出的发票。", Text); return; }
             if (!EnsureDirs()) return;

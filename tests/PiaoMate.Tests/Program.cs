@@ -125,6 +125,8 @@ static class T
         File.Delete(cp);
 
         RootDirTests(f1);
+        System.Threading.Tasks.Task.Run(() => InitialRootScanTests(f1, f2)).GetAwaiter().GetResult();
+        InitialRootScanUiTests(f1);
         ColumnOrderTests();
         DialogLayoutTests();
         HistoryAndDedupTests(f1, f2);
@@ -272,6 +274,165 @@ static class T
             Eq("||", cfg.InvoiceDir + "|" + cfg.ExportDir + "|" + cfg.ArchiveDir, "子窗体不写入单独目录");
         }
         finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    /// <summary>目录下全部文件的相对路径与内容哈希，用于确认「没有任何文件操作」。</summary>
+    static string Snapshot(string dir)
+    {
+        return string.Join("|", Directory.GetFileSystemEntries(dir, "*", SearchOption.AllDirectories)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .Select(p => p.Substring(dir.Length) + (File.Exists(p) ? ":" + Organizer.Hash(p) : "")));
+    }
+
+    static string CopyTo(string src, params string[] parts)
+    {
+        string dst = Path.Combine(parts);
+        Directory.CreateDirectory(Path.GetDirectoryName(dst));
+        File.Copy(src, dst);
+        return dst;
+    }
+
+    static async System.Threading.Tasks.Task InitialRootScanTests(string f1, string f2)
+    {
+        var A = SampleInvoice.A;
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_rootscan_" + Guid.NewGuid().ToString("N"));
+        string root = Path.Combine(tmp, "root");
+        try
+        {
+            var cfg = new Settings();
+            Eq(false, cfg.HasInitialScannedCurrentRoot, "未设根目录视为未扫描");
+            cfg.ChangeRootDir(root);
+            Eq(false, cfg.HasInitialScannedCurrentRoot, "首次设置根目录需扫描");
+
+            // 持久化与换根重置
+            cfg.MarkInitialScanDone();
+            string cfgFile = Path.Combine(tmp, "cfg.txt");
+            cfg.Save(cfgFile);
+            var loaded = Settings.Load(cfgFile);
+            Eq(root, loaded.InitialScanRoot, "InitialScanRoot 持久化");
+            Eq(true, loaded.HasInitialScannedCurrentRoot, "重启后同一根目录不再扫描");
+            loaded.RootDir = root.ToUpperInvariant() + "\\";
+            Eq(true, loaded.HasInitialScannedCurrentRoot, "大小写和末尾斜杠不影响判断");
+            loaded.ChangeRootDir(Path.Combine(tmp, "root2"));
+            Eq(false, loaded.HasInitialScannedCurrentRoot, "更换根目录后重新扫描");
+
+            // 剪枝：发票库 / 导出 / 下载暂存整棵子树不扫描
+            string top = CopyTo(f1, root, "a.PDF");
+            string deep = CopyTo(f2, root, "旧发票", "8月", "b.pdf");
+            CopyTo(f1, cfg.EffectiveArchiveDir, "x", "lib.pdf");
+            CopyTo(f1, cfg.EffectiveExportDir, "20260101_000000", "exp.pdf");
+            CopyTo(f1, cfg.StagingDir, "tmp.pdf");
+            File.WriteAllText(Path.Combine(root, "坏.pdf"), "not a pdf");
+            File.WriteAllText(Path.Combine(root, "说明.txt"), "x");
+            var found = RootScanner.EnumerateOutsideLibraryPdfs(cfg);
+            Eq("a.PDF,b.pdf,坏.pdf", string.Join(",", found.Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal)), "排除发票库/导出/下载暂存");
+            Eq(0, RootScanner.EnumerateOutsideLibraryPdfs(new Settings()).Count, "未设根目录不扫描");
+
+            // 扫描统计；只扫描（用户选「否」）不改动任何文件
+            string before = Snapshot(root);
+            var progress = new List<int>();
+            var scan = await RootScanner.ScanOutsideLibraryAsync(cfg, (d, total) => { lock (progress) progress.Add(d * 100 + total); });
+            Eq(2, scan.Count, "识别发票数");
+            Eq(1, scan.Unrecognized, "无法识别数");
+            Eq(68.00m, scan.TotalAmount, "合计金额");
+            Eq(true, progress.Contains(3) && progress.Contains(303), "进度从 0 到总数");
+            string prompt = scan.FormatPromptSummary();
+            Eq(true, prompt.Contains("2 张") && prompt.Contains("68.00 元") && prompt.Contains(A.BuyerName + "_" + A.BuyerTaxId) && prompt.Contains("1 个 PDF 无法识别"), "弹窗概要");
+            Eq(before, Snapshot(root), "扫描和取消导入时文件系统无变化");
+
+            // 取消扫描：开始前、进行中
+            foreach (bool midway in new[] { false, true })
+            {
+                var cts = new System.Threading.CancellationTokenSource();
+                if (!midway) cts.Cancel();
+                bool cancelled = false;
+                try { await RootScanner.ScanOutsideLibraryAsync(cfg, (d, total) => cts.Cancel(), cts.Token); }
+                catch (OperationCanceledException) { cancelled = true; }
+                Eq(true, cancelled, midway ? "扫描中途可取消" : "扫描开始前可取消");
+            }
+            Eq(before, Snapshot(root), "取消扫描时文件系统无变化");
+
+            // 确认导入：归档、记录；拒绝回收则保留原文件
+            var history = new InvoiceHistory(Path.Combine(tmp, "history.tsv"));
+            ImportSummary sum;
+            using (var importer = new MainImporter(cfg, history))
+                sum = await RootScanner.ImportAsync(importer, scan);
+            Eq(2, sum.Imported.Count, "确认后导入");
+            Eq(true, sum.Imported.All(i => Settings.IsSameOrUnder(i.Target, cfg.EffectiveArchiveDir)), "归档到发票库");
+            Eq(true, sum.Imported.Any(i => Path.GetFileName(Path.GetDirectoryName(i.Target)) == A.BuyerName + "_" + A.BuyerTaxId), "按 抬头_税号 归档");
+            Eq(true, history.FindImportByNumber(A.Number) != null, "写入导入记录");
+            Eq(0, MainImporter.SelectRecyclableSources(sum.LocalOrganized, cfg.RootDir).Count, "拖拽导入的回收范围仍不含根目录内文件");
+            var deleted = new List<string>();
+            Eq(0, RootScanner.RecycleImportedSources(sum, cfg, c => false, deleted.Add), "拒绝回收");
+            Eq(0, deleted.Count, "拒绝后不删除");
+            var asked = new List<string>();
+            int n = RootScanner.RecycleImportedSources(sum, cfg, c => { asked.AddRange(c.Select(i => i.Source)); return true; }, deleted.Add);
+            Eq(2, n, "确认后回收发票库外原文件");
+            Eq(true, asked.Contains(top) && asked.Contains(deep) && deleted.Count == 2, "回收对象为扫描到的原文件");
+
+            // 门禁：已导出过的发票不再导入，也不进入回收候选
+            var history2 = new InvoiceHistory(Path.Combine(tmp, "history2.tsv"));
+            history2.RecordExport(new[] { InvoiceParser.Parse(top) }, "测试");
+            var cfg2 = new Settings();
+            cfg2.ChangeRootDir(Path.Combine(tmp, "root3"));
+            string exported = CopyTo(f1, cfg2.RootDir, "again.pdf");
+            var scan2 = await RootScanner.ScanOutsideLibraryAsync(cfg2);
+            ImportSummary sum2;
+            using (var importer = new MainImporter(cfg2, history2))
+                sum2 = await RootScanner.ImportAsync(importer, scan2);
+            Eq(1, sum2.Blocked.Count, "门禁拦截已导出发票");
+            Eq(0, sum2.Imported.Count, "拦截后不归档");
+            bool confirmAsked = false;
+            Eq(0, RootScanner.RecycleImportedSources(sum2, cfg2, c => confirmAsked = true, deleted.Add), "拦截项不回收");
+            Eq(false, confirmAsked, "无可回收文件时不询问");
+            Eq(true, File.Exists(exported), "拦截项原文件保留");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    /// <summary>主窗口集成：启动时自动扫描，选「否」只保存记录，同一根目录不再询问。</summary>
+    static void InitialRootScanUiTests(string f1)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_rootscan_ui_" + Guid.NewGuid().ToString("N"));
+        string savedConfig = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, Settings.FileName);
+        try
+        {
+            var cfg = new Settings();
+            cfg.ChangeRootDir(Path.Combine(tmp, "root"));
+            CopyTo(f1, cfg.RootDir, "old.pdf");
+            string before = Snapshot(cfg.RootDir);
+            var history = new InvoiceHistory(Path.Combine(tmp, "history.tsv"));
+            for (int run = 1; run <= 2; run++)
+            {
+                int asked = 0, found = 0;
+                using (var form = new MainForm(cfg, history))
+                {
+                    form.StartPosition = FormStartPosition.Manual;
+                    form.Location = new System.Drawing.Point(-4000, -4000);
+                    form.ShowInTaskbar = false;
+                    form.ConfirmRootImport = r => { asked++; found = r.Count; return false; };
+                    form.Show();
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    // 第二次启动不应询问，固定等待一小段时间
+                    while (watch.ElapsedMilliseconds < (run == 1 ? 20000 : 1000) && asked == 0)
+                    {
+                        Application.DoEvents();
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    form.Close();
+                }
+                Eq(run == 1 ? 1 : 0, asked, "第 " + run + " 次启动询问次数");
+                if (run == 1) Eq(1, found, "启动扫描发现的发票数");
+                Eq(true, Settings.Load(savedConfig).HasInitialScannedCurrentRoot, "已保存初始化扫描记录");
+            }
+            Eq(before, Snapshot(cfg.RootDir), "选「否」后文件系统无变化");
+            Eq(0, history.GetAll().Count, "选「否」后无导入记录");
+        }
+        finally
+        {
+            try { File.Delete(savedConfig); } catch { }
+            try { Directory.Delete(tmp, true); } catch { }
+        }
     }
 
     /// <summary>内置公司列表（内部版 internal\companies.txt 的格式）。</summary>

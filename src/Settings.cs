@@ -20,6 +20,11 @@ namespace PiaoMate
         public string Phone = "", Email = "", IssueCompany = "";
         /// <summary>已同意的免责声明版本（见 DisclaimerForm.Version），为空表示尚未同意。</summary>
         public string DisclaimerAccepted = "";
+        /// <summary>已完成初始化扫描（找发票库以外的发票）的根目录。</summary>
+        public string InitialScanRoot = "";
+        /// <summary>当前根目录是否已做过初始化扫描；未设置根目录时为 false。</summary>
+        public bool HasInitialScannedCurrentRoot { get { return RootDir.Length > 0 && SameDir(InitialScanRoot, RootDir); } }
+        public void MarkInitialScanDone() { InitialScanRoot = RootDir; }
         /// <summary>发票库（按 抬头_税号 归档）。</summary>
         public string EffectiveArchiveDir
         {
@@ -244,6 +249,7 @@ namespace PiaoMate
                 if (d.TryGetValue("Email", out v)) s.Email = v;
                 if (d.TryGetValue("IssueCompany", out v)) s.IssueCompany = v;
                 if (d.TryGetValue("DisclaimerAccepted", out v)) s.DisclaimerAccepted = v;
+                if (d.TryGetValue("InitialScanRoot", out v)) s.InitialScanRoot = v;
                 if (d.TryGetValue("Recurse", out v)) s.Recurse = v == "1";
                 if (d.TryGetValue("DateEnabled", out v)) s.DateEnabled = v == "1";
                 DateTime dt;
@@ -290,6 +296,7 @@ namespace PiaoMate
             sb.AppendLine("Email=" + CleanLine(Email));
             sb.AppendLine("IssueCompany=" + CleanLine(IssueCompany));
             sb.AppendLine("DisclaimerAccepted=" + CleanLine(DisclaimerAccepted));
+            sb.AppendLine("InitialScanRoot=" + CleanLine(InitialScanRoot));
             sb.AppendLine("Recurse=" + (Recurse ? "1" : "0"));
             sb.AppendLine("DateEnabled=" + (DateEnabled ? "1" : "0"));
             sb.AppendLine("DateFrom=" + DateFrom.ToString("yyyy-MM-dd"));
