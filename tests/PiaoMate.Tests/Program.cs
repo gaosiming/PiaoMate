@@ -25,6 +25,10 @@ static class T
             Console.WriteLine((o.Ok ? "OK " + string.Join(";", o.Pdfs) : "FAIL") + " " + o.Message);
             return o.Ok ? 0 : 1;
         }
+        if (args.Length == 2 && args[0] == "--screenshot")
+        {
+            return CaptureMainScreenshot(args[1]);
+        }
         try { return Run(); } catch (Exception ex) { Console.WriteLine("EXC " + ex.GetType().FullName + ": " + ex.Message + ex.StackTrace); return 2; }
     }
     static int Run()
@@ -133,6 +137,7 @@ static class T
         CompanyListTests();
         AuditFixTests(f1);
         InputRouterTests(repo, f1, f2).GetAwaiter().GetResult();
+        MainImportAndRecycleTests(f1, f2).GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -1043,6 +1048,302 @@ static class T
         finally
         {
             try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    /// <summary>主窗口统一导入、门禁拦截、安全回收筛选与确认执行测试。</summary>
+    static async System.Threading.Tasks.Task MainImportAndRecycleTests(string f1, string f2)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_mainimp_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string rootDir = Path.Combine(tmp, "发票根");
+            string outsideDir = Path.Combine(tmp, "桌面外部");
+            Directory.CreateDirectory(outsideDir);
+            var cfg = new Settings { RootDir = rootDir };
+            cfg.EnsureSubDirs();
+            var hist = new InvoiceHistory(Path.Combine(tmp, "history.tsv"), new DateTime(2026, 12, 9, 10, 0, 0));
+
+            // 1. 安全回收：根目录内文件不回收
+            string insideDir = Path.Combine(rootDir, "待整理");
+            Directory.CreateDirectory(insideDir);
+            string insidePdf = Path.Combine(insideDir, "in_root.pdf");
+            File.Copy(f1, insidePdf);
+            var insideOrg = Organizer.Organize(new[] { InvoiceParser.Parse(insidePdf) }, cfg.EffectiveArchiveDir, false, null, "测试");
+            Eq(true, insideOrg[0].Verified, "根目录内文件归档校验成功");
+            Eq(0, MainImporter.SelectRecyclableSources(insideOrg, rootDir).Count, "根目录内文件不进入回收候选");
+            bool confirmCalled = false;
+            var deleted = new List<string>();
+            int nInside = MainImporter.RecycleVerifiedSources(insideOrg, rootDir, c => { confirmCalled = true; return true; }, p => deleted.Add(p));
+            Eq(0, nInside, "根目录内文件不回收");
+            Eq(false, confirmCalled, "无候选时不弹窗确认");
+            Eq(0, deleted.Count, "根目录内文件不调用删除委托");
+            Eq(true, File.Exists(insidePdf), "根目录内源文件保持存在");
+
+            // 2. 安全回收：哈希不一致不回收
+            string outMismatch = Path.Combine(outsideDir, "mismatch.pdf");
+            File.Copy(f1, outMismatch);
+            string fakeTarget = Path.Combine(cfg.EffectiveArchiveDir, "mismatch_target.pdf");
+            File.Copy(f2, fakeTarget); // 内容与 outMismatch 不同
+            var mismatchItem = new OrganizeItem { Source = outMismatch, Target = fakeTarget, Verified = true, Status = "已复制" };
+            Eq(0, MainImporter.SelectRecyclableSources(new[] { mismatchItem }, rootDir).Count, "哈希不一致文件不进入回收候选");
+            confirmCalled = false;
+            int nMismatch = MainImporter.RecycleVerifiedSources(new[] { mismatchItem }, rootDir, c => { confirmCalled = true; return true; }, p => deleted.Add(p));
+            Eq(0, nMismatch, "哈希不一致不回收");
+            Eq(false, confirmCalled, "哈希不一致时不询问用户");
+            Eq(true, File.Exists(outMismatch), "哈希不一致源文件保留");
+
+            // 3. 安全回收：根目录外且哈希一致，用户拒绝时不回收
+            string outRefuse = Path.Combine(outsideDir, "refuse.pdf");
+            File.Copy(f1, outRefuse);
+            var refuseItem = new OrganizeItem { Source = outRefuse, Target = insideOrg[0].Target, Verified = true, Status = "已复制" };
+            Eq(1, MainImporter.SelectRecyclableSources(new[] { refuseItem }, rootDir).Count, "根目录外且哈希一致进入回收候选");
+            confirmCalled = false;
+            int nRefuse = MainImporter.RecycleVerifiedSources(new[] { refuseItem }, rootDir, c => { confirmCalled = true; Eq(1, c.Count, "拒绝场景候选数为1"); return false; }, p => deleted.Add(p));
+            Eq(true, confirmCalled, "有候选时询问用户确认");
+            Eq(0, nRefuse, "用户拒绝不回收");
+            Eq(0, deleted.Count, "用户拒绝不调用删除委托");
+            Eq(true, File.Exists(outRefuse), "用户拒绝后原文件保留");
+
+            // 4. 安全回收：混合批次仅筛选根目录外且哈希一致项，用户同意后正确回收
+            string outOk = Path.Combine(outsideDir, "ok_recycle.pdf");
+            File.Copy(f1, outOk);
+            var okItem = new OrganizeItem { Source = outOk, Target = insideOrg[0].Target, Verified = true, Status = "已复制" };
+            IReadOnlyList<OrganizeItem> confirmedList = null;
+            int nOk = MainImporter.RecycleVerifiedSources(
+                new[] { insideOrg[0], mismatchItem, okItem },
+                rootDir,
+                c => { confirmedList = c; return true; },
+                p => { deleted.Add(p); File.Delete(p); });
+            Eq(1, confirmedList != null ? confirmedList.Count : 0, "混合批次仅筛选1个合规文件");
+            Eq(outOk, confirmedList != null ? confirmedList[0].Source : "", "筛选结果精确为根目录外合规文件");
+            Eq(1, nOk, "用户同意后正确回收1个文件");
+            Eq(1, deleted.Count, "仅对合规文件调用删除委托");
+            Eq(outOk, deleted[0], "删除委托收到正确源文件路径");
+            Eq(true, okItem.SourceDeleted, "回收后标记 SourceDeleted");
+            Eq(false, File.Exists(outOk), "合规源文件已移除");
+            Eq(true, File.Exists(insidePdf) && File.Exists(outMismatch), "非候选源文件均完好保留");
+
+            // 5. 导入分发与门禁拦截核心逻辑（使用独立干净根目录与历史）
+            string root2 = Path.Combine(tmp, "发票根2");
+            var cfg2 = new Settings { RootDir = root2 };
+            cfg2.EnsureSubDirs();
+            var hist2 = new InvoiceHistory(Path.Combine(tmp, "history2.tsv"), new DateTime(2026, 12, 9, 10, 0, 0));
+            byte[] pdf1Bytes = File.ReadAllBytes(f1);
+            byte[] pdf2Bytes = File.ReadAllBytes(f2);
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> mockFetch = (u, ct) =>
+            {
+                if (u.AbsoluteUri == "https://mock.example.test/direct-b.pdf")
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "direct-b.pdf", Body = pdf2Bytes });
+                if (u.AbsoluteUri == "https://mock.example.test/issue-page")
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes("<html><body><form><input name='title'/><button>提交开票</button></form></body></html>") });
+                return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "text/plain", Body = System.Text.Encoding.UTF8.GetBytes("not found") });
+            };
+
+            using (var importer = new MainImporter(cfg2, hist2, mockFetch))
+            {
+                // 5a. OrganizePdf 静默整理并写入 InvoiceHistory
+                string dropA = Path.Combine(outsideDir, "drop_a.pdf");
+                File.Copy(f1, dropA);
+                var sumA = await importer.ImportFiles(new[] { dropA });
+                Eq(1, sumA.Imported.Count, "OrganizePdf 导入成功");
+                Eq(1, sumA.LocalOrganized.Count, "OrganizePdf 记录到 LocalOrganized");
+                Eq(0, sumA.Blocked.Count, "首次导入不拦截");
+                Eq(true, File.Exists(sumA.Imported[0].Target), "归档目标文件存在");
+                Eq(true, hist2.FindImport(InvoiceParser.Parse(dropA)) != null, "导入写入 InvoiceHistory");
+
+                // 5b. 门禁拦截：重复导入同一张发票（已导入）
+                string dropADup = Path.Combine(outsideDir, "drop_a_dup.pdf");
+                File.Copy(f1, dropADup);
+                var sumDup = await importer.ImportFiles(new[] { dropADup });
+                Eq(0, sumDup.Imported.Count, "已导入发票不重复导入");
+                Eq(1, sumDup.Blocked.Count, "已导入发票被门禁拦截");
+                Eq(true, sumDup.Blocked[0].Detail.Contains("导入过"), "门禁拦截列出已导入原因");
+                Eq(0, sumDup.LocalOrganized.Count, "被拦截项不进入回收候选");
+
+                // 5c. DownloadUrl 下载至暂存目录后整理并清理暂存
+                var sumDl = await importer.ImportText("https://mock.example.test/direct-b.pdf");
+                Eq(1, sumDl.Imported.Count, "DownloadUrl 下载并整理成功");
+                Eq(0, sumDl.LocalOrganized.Count, "下载的暂存文件不询问回收");
+                Eq(0, Directory.GetDirectories(cfg2.StagingDir).Length, "下载完成后暂存子目录已清理");
+                Eq(true, hist2.FindImport(InvoiceParser.Parse(f2)) != null, "下载导入写入 InvoiceHistory");
+
+                // 5d. DownloadUrl 门禁拦截（已导出优先级高于已导入）
+                hist2.RecordExport(new[] { InvoiceParser.Parse(f2) }, "测试导出", new DateTime(2026, 12, 9, 11, 0, 0));
+                var sumDlBlocked = await importer.ImportText("https://mock.example.test/direct-b.pdf");
+                Eq(0, sumDlBlocked.Imported.Count, "已导出直链不重复导入");
+                Eq(1, sumDlBlocked.Blocked.Count, "已导出直链被门禁拦截");
+                Eq(true, sumDlBlocked.Blocked[0].Detail.Contains("导出过"), "门禁拦截列出已导出原因");
+
+                // 5e. IssueInBrowser 与 Unsupported 分发
+                var sumMix = await importer.ImportText("https://mock.example.test/issue-page\r\n不是链接的普通文字");
+                Eq(1, sumMix.BrowserItems.Count, "开票页分发到 BrowserItems");
+                Eq("https://mock.example.test/issue-page", sumMix.BrowserItems[0].Url, "BrowserItems 保留开票页地址");
+                Eq(1, sumMix.Unsupported.Count, "普通文字分发到 Unsupported");
+                Eq(true, sumMix.FormatReport().Contains("需在内置浏览器开票") && sumMix.FormatReport().Contains("不支持"), "汇总报告含浏览器开票与不支持明细");
+
+                // 5f. ScanFolder 跳过受管输出目录（导出/下载暂存）
+                string root3 = Path.Combine(tmp, "发票根3");
+                var cfg3 = new Settings { RootDir = root3 };
+                cfg3.EnsureSubDirs();
+                var hist3 = new InvoiceHistory(Path.Combine(tmp, "history3.tsv"), new DateTime(2026, 12, 9, 10, 0, 0));
+                File.Copy(f1, Path.Combine(root3, "new_in_root.pdf"));
+                File.Copy(f2, Path.Combine(cfg3.EffectiveExportDir, "exported_skip.pdf"));
+                File.Copy(f2, Path.Combine(cfg3.StagingDir, "staging_skip.pdf"));
+                using (var imp3 = new MainImporter(cfg3, hist3, mockFetch))
+                {
+                    var sumFolder = await imp3.ImportFiles(new[] { root3 });
+                    Eq(1, sumFolder.Imported.Count, "ScanFolder 仅导入非受管输出 PDF");
+                    Eq(0, MainImporter.SelectRecyclableSources(sumFolder.LocalOrganized, root3).Count, "ScanFolder 根目录内导入文件不回收");
+                }
+
+                // 5g. 文件夹中的重复发票同样走门禁（归档副本仍在时也不能报成导入成功）
+                string dupDir = Path.Combine(outsideDir, "dup_folder");
+                Directory.CreateDirectory(dupDir);
+                File.Copy(f1, Path.Combine(dupDir, "again.pdf"));
+                var sumDupFolder = await importer.ImportFiles(new[] { dupDir });
+                Eq(0, sumDupFolder.Imported.Count, "文件夹中的已导入发票不重复导入");
+                Eq(1, sumDupFolder.Blocked.Count, "文件夹中的已导入发票被门禁拦截");
+                Eq(0, sumDupFolder.LocalOrganized.Count, "文件夹中被拦截项不进入回收候选");
+            }
+
+            // 5h. 下载页链接路由时拿不到 PDF，下载后仍须走门禁
+            var cfg4 = new Settings { RootDir = Path.Combine(tmp, "发票根4") };
+            cfg4.EnsureSubDirs();
+            var hist4 = new InvoiceHistory(Path.Combine(tmp, "history4.tsv"), new DateTime(2026, 12, 9, 10, 0, 0));
+            byte[] pageBytes = File.ReadAllBytes(f1);
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> pageFetch = (u, ct) =>
+                System.Threading.Tasks.Task.FromResult(u.AbsolutePath == "/a.pdf"
+                    ? new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "a.pdf", Body = pageBytes }
+                    : new FetchResult { FinalUri = u, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes("<html><body><a href='/a.pdf'>下载发票</a></body></html>") });
+            using (var imp4 = new MainImporter(cfg4, hist4, pageFetch))
+            {
+                Eq(1, (await imp4.ImportText("https://mock.example.test/page")).Imported.Count, "下载页链接首次导入成功");
+                var again = await imp4.ImportText("https://mock.example.test/page");
+                Eq(0, again.Imported.Count, "下载页链接重复导入不计为成功");
+                Eq(true, again.Blocked.Count == 1 && again.Blocked[0].Detail.Contains("导入过"), "下载页链接重复导入被门禁拦截");
+                hist4.RecordExport(new[] { InvoiceParser.Parse(f1) }, "测试导出", new DateTime(2026, 12, 9, 11, 0, 0));
+                var exported = await imp4.ImportText("https://mock.example.test/page");
+                Eq(true, exported.Blocked.Count == 1 && exported.Blocked[0].Detail.Contains("导出过"), "下载页链接已导出时提示导出原因");
+            }
+
+            // 6. Ctrl+V 焦点拦截策略
+            using (var editableTb = new TextBox { ReadOnly = false, Enabled = true })
+            using (var readonlyTb = new TextBox { ReadOnly = true, Enabled = true })
+            using (var lvTest = new ListView())
+            {
+                Eq(false, MainForm.ShouldInterceptPaste(editableTb, false), "可编辑文本框+纯文字不拦截Ctrl+V");
+                Eq(true, MainForm.ShouldInterceptPaste(editableTb, true), "可编辑文本框+图片/文件拦截Ctrl+V");
+                Eq(true, MainForm.ShouldInterceptPaste(readonlyTb, false), "只读文本框+纯文字拦截Ctrl+V");
+                Eq(true, MainForm.ShouldInterceptPaste(lvTest, false), "列表获焦+纯文字拦截Ctrl+V");
+                Eq(true, MainForm.ShouldInterceptPaste(null, false), "无焦点控件拦截Ctrl+V");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    static int CaptureMainScreenshot(string outPath)
+    {
+        if (SampleInvoice.FontPath() == null) { Console.WriteLine("FAIL 缺少中文字体"); return 1; }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_shot_" + Guid.NewGuid().ToString("N"));
+        string fakeRoot = Path.Combine(tmp, "示例发票");
+        try
+        {
+            var cfg = new Settings
+            {
+                RootDir = fakeRoot,
+                Target = "500",
+                WinW = 1040,
+                WinH = 660,
+                DateFrom = new DateTime(2026, 1, 1),
+                DateTo = new DateTime(2026, 12, 9),
+                Companies = new List<KeyValuePair<string, string>>
+                {
+                    new KeyValuePair<string, string>("示例科技有限公司", "91110000MA00000001"),
+                    new KeyValuePair<string, string>("示例（北京）贸易有限公司", "91110000MA00000002")
+                }
+            };
+            cfg.EnsureSubDirs();
+            var samples = new[]
+            {
+                new SampleInvoice { Number = "26110000000000000001", Date = new DateTime(2026, 9, 3), BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", SellerName = "某某餐饮有限公司", SellerTaxId = "91110000MA0000000X", Item = "*餐饮服务*餐饮服务", Amount = 128.00m },
+                new SampleInvoice { Number = "26110000000000000002", Date = new DateTime(2026, 9, 12), BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", SellerName = "某某出行有限公司", SellerTaxId = "91110000MA0000000X", Item = "*运输服务*客运服务费", Amount = 46.50m },
+                new SampleInvoice { Number = "26110000000000000003", Date = new DateTime(2026, 10, 8), BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", SellerName = "某某酒店有限公司", SellerTaxId = "91110000MA0000000X", Item = "*住宿服务*住宿费", Amount = 398.00m },
+                new SampleInvoice { Number = "26110000000000000004", Date = new DateTime(2026, 10, 15), BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", SellerName = "某某超市有限公司", SellerTaxId = "91110000MA0000000X", Item = "*食品*饮用水", Amount = 23.80m },
+                new SampleInvoice { Number = "26110000000000000005", Date = new DateTime(2026, 10, 21), BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", SellerName = "某某办公有限公司", SellerTaxId = "91110000MA0000000X", Item = "*纸制品*打印纸", Amount = 156.00m },
+                new SampleInvoice { Number = "26110000000000000006", Date = new DateTime(2026, 10, 26), BuyerName = "示例（北京）贸易有限公司", BuyerTaxId = "91110000MA00000002", SellerName = "某某餐饮有限公司", SellerTaxId = "91110000MA0000000Y", Item = "*餐饮服务*餐费", Amount = 87.00m },
+                new SampleInvoice { Number = "26110000000000000007", Date = new DateTime(2026, 11, 2), BuyerName = "示例（北京）贸易有限公司", BuyerTaxId = "91110000MA00000002", SellerName = "某某速运有限公司", SellerTaxId = "91110000MA0000000Y", Item = "*物流辅助服务*收派服务费", Amount = 18.00m },
+                new SampleInvoice { Number = "26110000000000000008", Date = new DateTime(2026, 11, 9), BuyerName = "示例（北京）贸易有限公司", BuyerTaxId = "91110000MA00000002", SellerName = "某某出行有限公司", SellerTaxId = "91110000MA0000000Y", Item = "*运输服务*客运服务费", Amount = 62.30m }
+            };
+            var hist = new InvoiceHistory(Path.Combine(tmp, "hist.tsv"));
+            string staging = Path.Combine(tmp, "in");
+            Directory.CreateDirectory(staging);
+            for (int i = 0; i < samples.Length; i++)
+                samples[i].Save(Path.Combine(staging, "发票0" + (i + 1) + ".pdf"));
+            Organizer.Organize(Directory.GetFiles(staging, "*.pdf").Select(InvoiceParser.Parse), cfg.EffectiveArchiveDir, false, hist, "导入");
+
+            using (var f = new MainForm(cfg, hist))
+            {
+                // 读取 csproj 版本用于截图标题
+                f.Text = "票小秘 v1.1.1";
+                var timer = new Timer { Interval = 1200 };
+                timer.Tick += (s, e) =>
+                {
+                    timer.Stop();
+                    var matchBtn = FindControls<Button>(f).First(b => b.Text.Contains("匹配最接近"));
+                    matchBtn.PerformClick();
+                    // 将临时路径替换为虚构展示路径 D:\示例发票
+                    foreach (var tb in FindControls<TextBox>(f))
+                        if (tb.Text == fakeRoot) tb.Text = @"D:\示例发票";
+                    foreach (var lbl in FindControls<Label>(f))
+                        if (lbl.Text.Contains(fakeRoot)) lbl.Text = lbl.Text.Replace(fakeRoot, @"D:\示例发票");
+                    foreach (var lv in FindControls<ListView>(f))
+                        foreach (ListViewItem it in lv.Items)
+                            for (int k = 0; k < it.SubItems.Count; k++)
+                                if (it.SubItems[k].Text.Contains(fakeRoot))
+                                    it.SubItems[k].Text = it.SubItems[k].Text.Replace(fakeRoot, @"D:\示例发票");
+                    f.Refresh();
+                    Application.DoEvents();
+                    using (var bmp = new System.Drawing.Bitmap(f.Width, f.Height))
+                    {
+                        using (var g = System.Drawing.Graphics.FromImage(bmp))
+                        {
+                            IntPtr hdc = g.GetHdc();
+                            PrintWindow(f.Handle, hdc, 2);
+                            g.ReleaseHdc(hdc);
+                        }
+                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath)));
+                        bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    f.Close();
+                };
+                f.Shown += (s, e) => timer.Start();
+                Application.Run(f);
+            }
+            Console.WriteLine("OK screenshot -> " + Path.GetFullPath(outPath));
+            return 0;
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    static IEnumerable<TControl> FindControls<TControl>(Control root) where TControl : Control
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c is TControl tc) yield return tc;
+            foreach (var sub in FindControls<TControl>(c)) yield return sub;
         }
     }
 }

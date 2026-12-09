@@ -5,10 +5,12 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 
 namespace PiaoMate
 {
@@ -33,31 +35,39 @@ namespace PiaoMate
         ComboBox cmbCompany;
         ListView lv;
         Label lblStatus;
+        Panel dropPanel;
+        Label lblDrop;
+        bool dropHover, importing;
         Button btnScan, btnMatch, btnExport;
         ProgressBar bar;
         CancellationTokenSource scanCts;
+        CancellationTokenSource importCts;
 
-        public MainForm() : this(InvoiceHistory.Default) { }
+        public MainForm() : this(Settings.Load(), InvoiceHistory.Default) { }
 
-        public MainForm(InvoiceHistory history)
+        public MainForm(InvoiceHistory history) : this(Settings.Load(), history) { }
+
+        internal MainForm(Settings cfg, InvoiceHistory history)
         {
+            this.cfg = cfg ?? Settings.Load();
             this.history = history ?? InvoiceHistory.Default;
-            cfg = Settings.Load();
             Text = "票小秘 v" + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3) + (Settings.IsInternalEdition ? "（内部版）" : "");
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei UI", 9f);
             var wa = Screen.PrimaryScreen.WorkingArea;
-            ClientSize = new Size(Math.Min(cfg.WinW, wa.Width - 40), Math.Min(cfg.WinH, wa.Height - 80));
+            ClientSize = new Size(Math.Min(this.cfg.WinW, wa.Width - 40), Math.Min(this.cfg.WinH, wa.Height - 80));
             MinimumSize = new Size(480, 420);
             StartPosition = FormStartPosition.CenterScreen;
+            AllowDrop = true;
             BuildUi();
+            AttachDropHandlers(this);
             LoadToUi();
             Shown += (s, e) =>
             {
-                if (cfg.RootDir.Length > 0 || Directory.Exists(cfg.EffectiveInvoiceDir)) Scan();
+                if (this.cfg.RootDir.Length > 0 || Directory.Exists(this.cfg.EffectiveInvoiceDir)) Scan();
                 else lblStatus.Text = "请先选择发票根目录。";
             };
-            FormClosing += (s, e) => { if (scanCts != null) scanCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { cfg.WinW = ClientSize.Width; cfg.WinH = ClientSize.Height; } cfg.Save(); };
+            FormClosing += (s, e) => { if (scanCts != null) scanCts.Cancel(); if (importCts != null) importCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { this.cfg.WinW = ClientSize.Width; this.cfg.WinH = ClientSize.Height; } this.cfg.Save(); };
         }
 
         protected override void Dispose(bool disposing)
@@ -68,6 +78,12 @@ namespace PiaoMate
                 scanCts.Dispose();
                 scanCts = null;
             }
+            if (disposing && importCts != null)
+            {
+                importCts.Cancel();
+                importCts.Dispose();
+                importCts = null;
+            }
             if (disposing) dirTip.Dispose();
             base.Dispose(disposing);
         }
@@ -77,8 +93,9 @@ namespace PiaoMate
 
         void BuildUi()
         {
-            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(8), AutoScroll = true };
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(8), AutoScroll = true };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -178,8 +195,43 @@ namespace PiaoMate
             bNone.Click += (s, e) => SetAll(false);
             txtTarget.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { MatchNow(); e.SuppressKeyPress = true; } };
 
+            // 拖拽/粘贴统一导入提示区
+            dropPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Height = 32,
+                Margin = new Padding(3, 4, 3, 4),
+                Padding = new Padding(10, 4, 10, 4),
+                BackColor = Color.FromArgb(0xF0, 0xF6, 0xFC),
+                AllowDrop = true
+            };
+            dropPanel.Paint += (s, e) =>
+            {
+                var borderColor = dropHover ? Color.FromArgb(0x1E, 0x6F, 0xC5) : Color.FromArgb(0x90, 0xB8, 0xE8);
+                using (var pen = new Pen(borderColor, dropHover ? 2f : 1f) { DashStyle = DashStyle.Dash })
+                {
+                    var rc = dropPanel.ClientRectangle;
+                    rc.Width -= 1; rc.Height -= 1;
+                    e.Graphics.DrawRectangle(pen, rc);
+                }
+            };
+            lblDrop = new Label
+            {
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
+                AutoEllipsis = true,
+                ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79),
+                Text = "拖入发票 PDF、文件夹或二维码图片，或按 Ctrl+V 粘贴链接与二维码截图，自动导入到发票库",
+                AllowDrop = true
+            };
+            dropPanel.Controls.Add(lblDrop);
+            AttachDropHandlers(dropPanel);
+            AttachDropHandlers(lblDrop);
+            root.Controls.Add(dropPanel, 0, 3);
+
             // 列表
-            lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, CheckBoxes = true, HideSelection = false, Scrollable = true, ShowItemToolTips = true, AllowColumnReorder = true };
+            lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, CheckBoxes = true, HideSelection = false, Scrollable = true, ShowItemToolTips = true, AllowColumnReorder = true, AllowDrop = true };
+            AttachDropHandlers(lv);
             lv.Columns.Add(new ColumnHeader { Name = "chk", Text = "", Width = 24 });
             lv.Columns.Add(new ColumnHeader { Name = "number", Text = "发票号", Width = 165 });
             lv.Columns.Add(new ColumnHeader { Name = "amount", Text = "发票金额", Width = 90, TextAlign = HorizontalAlignment.Right });
@@ -209,7 +261,7 @@ namespace PiaoMate
             }));
             menu.Opening += (s, e) => { if (lv.SelectedItems.Count == 0) e.Cancel = true; };
             lv.ContextMenuStrip = menu;
-            root.Controls.Add(lv, 0, 3);
+            root.Controls.Add(lv, 0, 4);
 
             // 底部
             var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, AutoSize = true };
@@ -221,7 +273,186 @@ namespace PiaoMate
             btnExport = new Button { Text = "导出所选并打开目录", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
             btnExport.Click += (s, e) => DoExport();
             bottom.Controls.Add(lblStatus, 0, 0); bottom.Controls.Add(bar, 1, 0); bottom.Controls.Add(btnExport, 2, 0);
-            root.Controls.Add(bottom, 0, 4);
+            root.Controls.Add(bottom, 0, 5);
+        }
+
+        // ---------- 拖拽 / 粘贴统一导入 ----------
+        void AttachDropHandlers(Control c)
+        {
+            c.AllowDrop = true;
+            c.DragEnter += (s, e) =>
+            {
+                bool ok = HasDropData(e.Data);
+                e.Effect = ok ? DragDropEffects.Copy : DragDropEffects.None;
+                SetDropHover(ok);
+            };
+            c.DragLeave += (s, e) => SetDropHover(false);
+            c.DragDrop += (s, e) => { SetDropHover(false); HandleDropData(e.Data); };
+        }
+
+        void SetDropHover(bool hover)
+        {
+            if (dropHover == hover || dropPanel == null || dropPanel.IsDisposed) return;
+            dropHover = hover;
+            dropPanel.BackColor = hover ? Color.FromArgb(0xDC, 0xEC, 0xFC) : Color.FromArgb(0xF0, 0xF6, 0xFC);
+            dropPanel.Invalidate();
+        }
+
+        static bool HasDropData(IDataObject data)
+        {
+            if (data == null) return false;
+            return data.GetDataPresent(DataFormats.FileDrop)
+                || data.GetDataPresent(DataFormats.Bitmap)
+                || data.GetDataPresent(DataFormats.Html)
+                || data.GetDataPresent(DataFormats.UnicodeText)
+                || data.GetDataPresent(DataFormats.Text);
+        }
+
+        /// <summary>判断是否由主窗口拦截 Ctrl+V 进行导入：可编辑文本框获焦且剪贴板仅含文字时交给文本框自行粘贴。</summary>
+        public static bool ShouldInterceptPaste(Control activeControl, bool hasNonTextClipboard)
+        {
+            var tb = activeControl as TextBoxBase;
+            bool editableText = tb != null && !tb.ReadOnly && tb.Enabled;
+            return !editableText || hasNonTextClipboard;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.V))
+            {
+                bool hasNonText = false;
+                // Excel/Word 复制的内容同时带图片和文字，在输入框里应按文字粘贴
+                try { hasNonText = Clipboard.ContainsFileDropList() || (Clipboard.ContainsImage() && !Clipboard.ContainsText()); } catch { }
+                if (ShouldInterceptPaste(ActiveControl, hasNonText))
+                {
+                    HandleClipboardPaste();
+                    return true;
+                }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        void HandleClipboardPaste()
+        {
+            try
+            {
+                var data = Clipboard.GetDataObject();
+                if (data == null) { lblStatus.Text = "剪贴板中没有图片、链接或文件。"; return; }
+                HandleDropData(data);
+            }
+            catch (Exception ex) { MessageBox.Show(this, "读取剪贴板失败：" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
+        static ClipboardInput BuildClipboardInput(IDataObject data)
+        {
+            var input = new ClipboardInput();
+            if (data == null) return input;
+            if (data.GetDataPresent(DataFormats.FileDrop))
+            {
+                var files = data.GetData(DataFormats.FileDrop) as string[];
+                if (files != null && files.Length > 0) input.Files = files;
+            }
+            if (data.GetDataPresent(DataFormats.Bitmap))
+            {
+                var img = data.GetData(DataFormats.Bitmap) as Image;
+                if (img != null) input.Image = new Bitmap(img);
+            }
+            if (data.GetDataPresent(DataFormats.UnicodeText) || data.GetDataPresent(DataFormats.Text))
+                input.Text = (data.GetData(DataFormats.UnicodeText) ?? data.GetData(DataFormats.Text)) as string;
+            if (string.IsNullOrWhiteSpace(input.Text) && data.GetDataPresent(DataFormats.Html))
+            {
+                var html = data.GetData(DataFormats.Html) as string ?? "";
+                var m = Regex.Match(html, @"<img[^>]+src\s*=\s*[""'](https?://[^""']+)[""']", RegexOptions.IgnoreCase);
+                if (m.Success) input.Text = m.Groups[1].Value;
+            }
+            return input;
+        }
+
+        async void HandleDropData(IDataObject data)
+        {
+            if (importing) { lblStatus.Text = "正在导入上一批内容，请稍候…"; return; }
+            var input = BuildClipboardInput(data);
+            if ((input.Files == null || input.Files.Count == 0) && input.Image == null && string.IsNullOrWhiteSpace(input.Text))
+            {
+                if (input.Image != null) input.Image.Dispose();
+                lblStatus.Text = "没有可导入的文件、图片或链接。";
+                return;
+            }
+            if (!CommitRoot() || !EnsureDirs())
+            {
+                if (input.Image != null) input.Image.Dispose();
+                return;
+            }
+
+            importing = true;
+            if (importCts != null) { importCts.Cancel(); importCts.Dispose(); }
+            var cts = importCts = new CancellationTokenSource();
+            bar.Style = ProgressBarStyle.Marquee;
+            bar.Visible = true;
+            lblStatus.Text = "正在识别并导入…";
+            ImportSummary summary = null;
+            try
+            {
+                summary = await Task.Run(async () =>
+                {
+                    using (var importer = new MainImporter(cfg, history))
+                        return await importer.ImportClipboard(input, cts.Token).ConfigureAwait(false);
+                }, cts.Token);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "导入失败：" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            finally
+            {
+                if (input.Image != null) input.Image.Dispose();
+                importing = false;
+                if (!IsDisposed) { bar.Style = ProgressBarStyle.Blocks; bar.Visible = false; }
+            }
+
+            if (IsDisposed || cts.IsCancellationRequested || summary == null) return;
+
+            int recycled = MainImporter.RecycleVerifiedSources(summary.LocalOrganized, cfg.RootDir, ConfirmRecycle, Organizer.RecycleBin);
+            lblStatus.Text = summary.FormatStatusLine(recycled);
+            if (summary.HasAnyChange) Scan();
+
+            if (summary.HasIssues || summary.Imported.Count > 0 || summary.Skipped.Count > 0)
+            {
+                var icon = summary.HasIssues ? MessageBoxIcon.Warning : MessageBoxIcon.Information;
+                MessageBox.Show(this, summary.FormatReport(recycled), Text, MessageBoxButtons.OK, icon);
+            }
+
+            if (summary.BrowserItems.Count > 0)
+                OpenIssueBrowserItems(summary.BrowserItems);
+        }
+
+        bool ConfirmRecycle(IReadOnlyList<OrganizeItem> candidates)
+        {
+            var preview = string.Join("\n", candidates.Take(10).Select(c => "  · " + c.Source))
+                + (candidates.Count > 10 ? "\n  ……等共 " + candidates.Count + " 个文件" : "");
+            string msg = "已将 " + candidates.Count + " 个发票文件校验无误并归档到发票库。\n\n以下原文件位于发票根目录之外，是否移入回收站？\n\n" + preview;
+            return MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        void OpenIssueBrowserItems(IList<BrowserEntry> browserItems)
+        {
+            if (IsDisposed || browserItems == null || browserItems.Count == 0) return;
+            if (IssueForm.Companies(cfg).Count == 0)
+            {
+                MessageBox.Show(this, "检测到开票申请页，但还没有可用的开票抬头。请在主窗口筛选区选「自定义…」填写公司名称和税号，或在配置文件 PiaoMate.config 中用 CompanyN=名称|税号 添加备选公司。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!IssuePicker.Pick(this, cfg)) return;
+            foreach (var b in browserItems)
+            {
+                var f = new IssueForm(cfg, b.Url, cfg.EffectiveArchiveDir, history, res =>
+                {
+                    if (!IsDisposed) Scan();
+                });
+                f.Show(this);
+            }
         }
 
         void OpenTool(Func<Form> create)
@@ -415,7 +646,7 @@ namespace PiaoMate
             Refilter();
             int bad = all.Count(i => !i.Ok);
             if (bad > 0) lblStatus.Text += "    （" + bad + " 个 PDF 无法识别，已灰色显示）";
-            if (all.Count == 0) lblStatus.Text = "发票目录中还没有 PDF，可用顶部的「整理发票」或「下载发票」添加。";
+            if (all.Count == 0) lblStatus.Text = "发票目录中还没有 PDF，可直接拖入/粘贴发票或链接，也可用顶部的「整理发票」「下载发票」添加。";
         }
 
         internal static List<string> EnumeratePdfs(string dir, bool recurse)
