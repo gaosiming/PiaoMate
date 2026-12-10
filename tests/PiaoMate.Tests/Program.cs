@@ -145,6 +145,7 @@ static class T
         MainImportAndRecycleTests(f1, f2).GetAwaiter().GetResult();
         XmlAndOfdTests(f1, f2).GetAwaiter().GetResult();
         UpdaterTests().GetAwaiter().GetResult();
+        DedupAndHistoryDeleteTests(f1, f2);
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -1854,6 +1855,93 @@ static class T
             Eq(true, script.Contains("chcp 65001") && script.Contains("PID=12345") && script.Contains("copy /Y \"%STAGED_EXE%\" \"%TARGET_EXE%\""), "更新脚本包含等待进程与替换逻辑");
             Eq(true, script.Contains("start \"\" \"%TARGET_EXE%\""), "更新脚本包含重启新版本逻辑");
             Eq(false, script.Contains("PiaoMate.config") || script.Contains("PiaoMate.history.tsv"), "更新脚本绝不覆盖用户配置与历史记录");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    static void DedupAndHistoryDeleteTests(string f1, string f2)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "pm_dedup_del_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. 列表去重：同发票号 PDF + XML 优先保留 PDF；同发票号两份 PDF 优先保留含发票号文件名
+            var xmlA = new Invoice { Ok = true, Number = "26110000000000000001", Path = Path.Combine(tmp, "a.xml"), FileName = "a.xml", Amount = 34.92m };
+            var pdfShort = new Invoice { Ok = true, Number = "26110000000000000001", Path = Path.Combine(tmp, "copy.pdf"), FileName = "copy.pdf", Amount = 34.92m };
+            var pdfNamed = new Invoice { Ok = true, Number = "26110000000000000001", Path = Path.Combine(tmp, "34.92_示例_26110000000000000001.pdf"), FileName = "34.92_示例_26110000000000000001.pdf", Amount = 34.92m };
+            var pdfB = new Invoice { Ok = true, Number = "26110000000000000002", Path = Path.Combine(tmp, "b.pdf"), FileName = "b.pdf", Amount = 33.08m };
+
+            int hidden;
+            var deduped = MainForm.DeduplicateInvoices(new[] { xmlA, pdfShort, pdfNamed, pdfB }, out hidden);
+            Eq(2, deduped.Count, "列表去重后仅保留 2 条不重复发票");
+            Eq(2, hidden, "隐藏 2 份重复副本");
+            Eq(pdfNamed.FileName, deduped[0].FileName, "同号优先保留含发票号的 PDF");
+
+            // 无发票号但文件内容完全相同（SHA-256 相同）时也去重
+            string dup1 = Path.Combine(tmp, "dup1.pdf"), dup2 = Path.Combine(tmp, "dup2.pdf");
+            File.Copy(f1, dup1); File.Copy(f1, dup2);
+            var noNum1 = new Invoice { Ok = true, Number = "", Path = dup1, FileName = "dup1.pdf", Amount = 34.92m };
+            var noNum2 = new Invoice { Ok = true, Number = "", Path = dup2, FileName = "dup2.pdf", Amount = 34.92m };
+            var dedupHash = MainForm.DeduplicateInvoices(new[] { noNum1, noNum2 }, out hidden);
+            Eq(1, dedupHash.Count, "无发票号但内容相同的文件去重为 1 条");
+            Eq(1, hidden, "无发票号重复副本计数为 1");
+
+            // 1.5 同发票号 2 个不同文件名：FindDuplicateGroups 选出保留项，RecycleDuplicates 仅清理多余副本
+            string pOld = Path.Combine(tmp, "59.60_示例_20260826.pdf");
+            string pNew = Path.Combine(tmp, "59.60_示例_26110000000000000001_20260826.pdf");
+            File.Copy(f1, pOld); File.Copy(f1, pNew);
+            var invOld = new Invoice { Ok = true, Number = "26110000000000000001", Path = pOld, FileName = Path.GetFileName(pOld), Amount = 59.60m };
+            var invNew = new Invoice { Ok = true, Number = "26110000000000000001", Path = pNew, FileName = Path.GetFileName(pNew), Amount = 59.60m };
+            var dupGroups = MainForm.FindDuplicateGroups(new[] { invOld, invNew, pdfB });
+            Eq(1, dupGroups.Count, "FindDuplicateGroups 检出 1 组同发票号重复文件");
+            Eq(pNew, dupGroups[0].Keep.Path, "优先保留文件名含发票号的副本");
+            Eq(1, dupGroups[0].Duplicates.Count, "多余副本数为 1");
+            Eq(pOld, dupGroups[0].Duplicates[0].Path, "多余副本为旧命名文件");
+            List<string> recFailed;
+            var recycled = new List<string>();
+            var removedSet = MainForm.RecycleDuplicates(dupGroups, p => { recycled.Add(p); File.Delete(p); }, out recFailed);
+            Eq(0, recFailed.Count, "清理重复文件无失败");
+            Eq(1, removedSet.Count, "成功清理 1 份重复文件");
+            Eq(true, File.Exists(pNew) && !File.Exists(pOld), "保留推荐的 1 份文件，移除多余副本");
+
+            // 2. InvoiceHistory.RemoveRecords：删除无发票号导入记录后解除门禁并持久化
+            string hp = Path.Combine(tmp, "hist.tsv");
+            var hist = new InvoiceHistory(hp);
+            var invNoNum = new Invoice { Ok = true, Number = "", Path = dup1, FileName = "dup1.pdf", Amount = 59.60m, BuyerName = "示例科技有限公司" };
+            var invOther = InvoiceParser.Parse(f2);
+            string h1 = Organizer.Hash(dup1);
+            hist.RecordImport(invNoNum, "整理", h1);
+            hist.RecordImport(invOther, "整理", Organizer.Hash(f2));
+            Eq(2, hist.Count, "删除前共 2 条历史记录");
+            Eq(true, hist.FindImport(invNoNum, h1) != null, "删除前无发票号记录命中导入门禁");
+
+            var targetRec = hist.GetAll().First(r => string.IsNullOrEmpty(r.Number));
+            Eq(1, hist.RemoveRecords(new[] { targetRec }), "成功删除 1 条记录");
+            Eq(1, hist.Count, "内存剩余 1 条记录");
+            Eq(true, hist.FindImport(invNoNum, h1) == null, "删除后解除该发票的导入门禁");
+            Eq(true, hist.FindImport(invOther) != null, "未删除的记录仍在门禁中");
+
+            var reloaded = new InvoiceHistory(hp);
+            Eq(1, reloaded.Count, "重新从磁盘加载后仍为 1 条");
+            Eq(true, reloaded.FindImport(invNoNum, h1) == null, "重新加载后已删除记录不会恢复");
+
+            // 3. HistoryForm 包含删除按钮与右键删除菜单
+            var prevCtx = System.Threading.SynchronizationContext.Current;
+            try
+            {
+                using (var hf = new HistoryForm(reloaded))
+                {
+                    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                    var btnDel = (Button)typeof(HistoryForm).GetField("btnDelete", flags).GetValue(hf);
+                    var lv = (ListView)typeof(HistoryForm).GetField("lv", flags).GetValue(hf);
+                    Eq(true, btnDel != null && btnDel.Text == "删除所选", "HistoryForm 包含「删除所选」按钮");
+                    Eq(true, lv.ContextMenuStrip.Items.Cast<ToolStripItem>().Any(i => i.Text == "删除所选记录"), "HistoryForm 右键菜单包含「删除所选记录」");
+                }
+            }
+            finally { System.Threading.SynchronizationContext.SetSynchronizationContext(prevCtx); }
         }
         finally
         {

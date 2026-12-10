@@ -21,6 +21,7 @@ namespace PiaoMate
         readonly InvoiceHistory history;
         readonly List<Invoice> all = new List<Invoice>();
         readonly List<Invoice> shown = new List<Invoice>();
+        int hiddenDupCount;
         bool suppress;
         int sortCol = 3; bool sortAsc = true;
 
@@ -53,6 +54,9 @@ namespace PiaoMate
         string rootScanDir = "";
         /// <summary>扫描到历史发票后是否导入整理（默认弹窗询问；测试时替换）。</summary>
         internal Func<RootScanResult, bool> ConfirmRootImport;
+        /// <summary>发现同发票号重复文件时是否清理多余副本（默认弹窗询问；测试时替换）。</summary>
+        internal Func<List<DuplicateGroup>, bool> ConfirmCleanDuplicates;
+        readonly HashSet<string> promptedDupFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public MainForm() : this(Settings.Load(), InvoiceHistory.Default, true) { }
 
@@ -75,6 +79,7 @@ namespace PiaoMate
             AttachDropHandlers(this);
             LoadToUi();
             ConfirmRootImport = AskRootImport;
+            ConfirmCleanDuplicates = AskCleanDuplicates;
             Shown += (s, e) =>
             {
                 if (this.cfg.RootDir.Length > 0 || Directory.Exists(this.cfg.EffectiveInvoiceDir)) Scan();
@@ -132,7 +137,7 @@ namespace PiaoMate
             var tbHistory = new ToolStripButton("导入导出记录") { ToolTipText = "查看最近 14 个月的发票导入与导出记录" };
             tbOrganize.Click += (s, e) => OpenTool(() => new OrganizeForm(cfg, cfg.OrganizeSourceDir, history));
             tbDownload.Click += (s, e) => OpenTool(() => new DownloadForm(cfg, history));
-            tbHistory.Click += (s, e) => { using (var hf = new HistoryForm(history)) hf.ShowDialog(this); };
+            tbHistory.Click += (s, e) => { using (var hf = new HistoryForm(history)) hf.ShowDialog(this); Refilter(); };
             tools.Items.Add(new ToolStripLabel("凑金额导出（本页）"));
             tools.Items.Add(new ToolStripSeparator());
             tools.Items.Add(tbOrganize);
@@ -907,6 +912,7 @@ namespace PiaoMate
             all.Clear(); all.AddRange(results);
             bar.Visible = false; btnScan.Enabled = true;
             Refilter();
+            PromptCleanDuplicatesIfAny();
             int bad = all.Count(i => !i.Ok);
             if (bad > 0) lblStatus.Text += "    （" + bad + " 个文件无法识别，已灰色显示）";
             if (all.Count == 0) lblStatus.Text = "发票目录中还没有发票文件，可直接拖入/粘贴发票或链接，也可用顶部的「整理发票」「下载发票」添加。";
@@ -960,6 +966,201 @@ namespace PiaoMate
             return true;
         }
 
+        internal class DuplicateGroup
+        {
+            public string Number = "";
+            public Invoice Keep;
+            public readonly List<Invoice> Duplicates = new List<Invoice>();
+        }
+
+        /// <summary>
+        /// 找出同发票号（无发票号时按文件 SHA-256）存在多个不同文件的分组，每组选出推荐保留的 1 份与其余多余副本。
+        /// </summary>
+        internal static List<DuplicateGroup> FindDuplicateGroups(IEnumerable<Invoice> source)
+        {
+            var groups = new Dictionary<string, DuplicateGroup>(StringComparer.OrdinalIgnoreCase);
+            var order = new List<DuplicateGroup>();
+            foreach (var inv in source ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null || !inv.Ok) continue;
+                string num = string.IsNullOrWhiteSpace(inv.Number) ? "" : inv.Number.Trim();
+                string key = num.Length > 0 ? "N:" + num : "";
+                if (key.Length == 0)
+                {
+                    string hash = InvoiceHistory.FallbackHash(inv);
+                    if (hash.Length > 0) key = "H:" + hash;
+                }
+                if (key.Length == 0) continue;
+                DuplicateGroup g;
+                if (!groups.TryGetValue(key, out g))
+                {
+                    g = new DuplicateGroup { Number = num, Keep = inv };
+                    groups[key] = g;
+                    order.Add(g);
+                }
+                else
+                {
+                    if (PreferInvoice(inv, g.Keep))
+                    {
+                        g.Duplicates.Add(g.Keep);
+                        g.Keep = inv;
+                    }
+                    else g.Duplicates.Add(inv);
+                }
+            }
+            return order.Where(g => g.Duplicates.Count > 0).ToList();
+        }
+
+        /// <summary>将各重复组中的多余副本移入回收站（绝不删除保留项），返回成功移除的文件集合。</summary>
+        internal static HashSet<string> RecycleDuplicates(
+            IEnumerable<DuplicateGroup> groups,
+            Action<string> recycleFile,
+            out List<string> failed)
+        {
+            failed = new List<string>();
+            var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var keepPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = (groups ?? Enumerable.Empty<DuplicateGroup>()).ToList();
+            foreach (var g in list)
+                if (g.Keep != null && !string.IsNullOrEmpty(g.Keep.Path)) keepPaths.Add(g.Keep.Path);
+
+            Action<string> del = recycleFile ?? (p => Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                p, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin));
+
+            foreach (var g in list)
+            {
+                foreach (var dup in g.Duplicates)
+                {
+                    if (dup == null || string.IsNullOrEmpty(dup.Path)) continue;
+                    if (keepPaths.Contains(dup.Path) || removed.Contains(dup.Path)) continue;
+                    try
+                    {
+                        if (File.Exists(dup.Path)) del(dup.Path);
+                        removed.Add(dup.Path);
+                    }
+                    catch (Exception ex)
+                    {
+                        failed.Add(dup.FileName + "：" + ex.Message);
+                    }
+                }
+            }
+            return removed;
+        }
+
+        void PromptCleanDuplicatesIfAny()
+        {
+            if (IsDisposed || ConfirmCleanDuplicates == null) return;
+            var groups = FindDuplicateGroups(all)
+                .Where(g => g.Duplicates.Any(d => !string.IsNullOrEmpty(d.Path) && !promptedDupFiles.Contains(d.Path)))
+                .ToList();
+            if (groups.Count == 0) return;
+            foreach (var g in groups)
+                foreach (var d in g.Duplicates)
+                    if (!string.IsNullOrEmpty(d.Path)) promptedDupFiles.Add(d.Path);
+
+            if (!ConfirmCleanDuplicates(groups)) return;
+            List<string> failed;
+            var removed = RecycleDuplicates(groups, null, out failed);
+            if (removed.Count > 0)
+            {
+                all.RemoveAll(i => !string.IsNullOrEmpty(i.Path) && removed.Contains(i.Path));
+                Refilter();
+                lblStatus.Text += "    （已将 " + removed.Count + " 份重复发票移入回收站，仅保留 1 份）";
+            }
+            if (failed.Count > 0 && !IsDisposed)
+            {
+                MessageBox.Show(this, "以下重复文件未能移入回收站：\n\n" + string.Join("\n", failed.Take(10)),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        bool AskCleanDuplicates(List<DuplicateGroup> groups)
+        {
+            int dupCount = groups.Sum(g => g.Duplicates.Count);
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("发现 " + groups.Count + " 组同发票号的重复文件（共 " + dupCount + " 份多余副本）：");
+            sb.AppendLine();
+            foreach (var g in groups.Take(8))
+            {
+                string title = g.Number.Length > 0 ? "发票号 " + g.Number : "相同内容发票（" + g.Keep.Amount.ToString("F2", CultureInfo.InvariantCulture) + " 元）";
+                sb.AppendLine("• " + title);
+                sb.AppendLine("  保留：" + g.Keep.FileName);
+                sb.AppendLine("  移入回收站：" + string.Join("、", g.Duplicates.Select(d => d.FileName)));
+            }
+            if (groups.Count > 8) sb.AppendLine("……等共 " + groups.Count + " 组");
+            sb.AppendLine();
+            sb.Append("是否仅保留每组推荐的 1 份文件，并将其余 " + dupCount + " 份重复文件移入回收站？");
+            return MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        /// <summary>
+        /// 对列表中的有效发票按发票号（无发票号时按文件 SHA-256）去重，每组择优保留 1 条显示：
+        /// 优先保留已勾选、PDF 格式（其次 OFD、XML）、文件名含发票号或路径更短的副本。
+        /// </summary>
+        internal static List<Invoice> DeduplicateInvoices(IEnumerable<Invoice> source, out int hiddenDupCount)
+        {
+            hiddenDupCount = 0;
+            var result = new List<Invoice>();
+            var keyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var inv in source ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null || !inv.Ok) continue;
+                string num = string.IsNullOrWhiteSpace(inv.Number) ? "" : inv.Number.Trim();
+                string key = num.Length > 0 ? "N:" + num : "";
+                if (key.Length == 0)
+                {
+                    string hash = InvoiceHistory.FallbackHash(inv);
+                    if (hash.Length > 0) key = "H:" + hash;
+                }
+                if (key.Length == 0) { result.Add(inv); continue; }
+                int idx;
+                if (!keyToIndex.TryGetValue(key, out idx))
+                {
+                    keyToIndex[key] = result.Count;
+                    result.Add(inv);
+                }
+                else
+                {
+                    hiddenDupCount++;
+                    var existing = result[idx];
+                    if (PreferInvoice(inv, existing))
+                    {
+                        existing.Checked = false;
+                        result[idx] = inv;
+                    }
+                    else inv.Checked = false;
+                }
+            }
+            return result;
+        }
+
+        static bool PreferInvoice(Invoice candidate, Invoice existing)
+        {
+            if (candidate.Checked != existing.Checked) return candidate.Checked;
+            int cr = FormatRank(candidate.Path), er = FormatRank(existing.Path);
+            if (cr != er) return cr < er;
+            string num = string.IsNullOrWhiteSpace(candidate.Number) ? "" : candidate.Number.Trim();
+            if (num.Length > 0)
+            {
+                bool cHas = !string.IsNullOrEmpty(candidate.FileName) && candidate.FileName.IndexOf(num, StringComparison.OrdinalIgnoreCase) >= 0;
+                bool eHas = !string.IsNullOrEmpty(existing.FileName) && existing.FileName.IndexOf(num, StringComparison.OrdinalIgnoreCase) >= 0;
+                if (cHas != eHas) return cHas;
+            }
+            string cp = candidate.Path ?? "", ep = existing.Path ?? "";
+            if (cp.Length != ep.Length) return cp.Length < ep.Length;
+            return string.Compare(cp, ep, StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
+        static int FormatRank(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return 9;
+            string ext = Path.GetExtension(path);
+            if (string.Equals(ext, ".pdf", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (string.Equals(ext, ".ofd", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (string.Equals(ext, ".xml", StringComparison.OrdinalIgnoreCase)) return 2;
+            return 3;
+        }
+
         void Refilter()
         {
             history.ReloadIfChanged();
@@ -967,24 +1168,15 @@ namespace PiaoMate
             lv.BeginUpdate();
             lv.Items.Clear();
             shown.Clear();
-            var rows = new List<Invoice>(all.Where(i => Pass(i)));
+            var rows = DeduplicateInvoices(all.Where(i => Pass(i)), out hiddenDupCount);
             rows.Sort(Compare);
-            var numCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var i in all)
-            {
-                if (!i.Ok || string.IsNullOrWhiteSpace(i.Number)) continue;
-                string k = i.Number.Trim();
-                int cnt; numCounts.TryGetValue(k, out cnt); numCounts[k] = cnt + 1;
-            }
             // 无法识别的放最后（灰色）
             var bad = all.Where(i => !i.Ok).OrderBy(i => i.FileName).ToList();
             foreach (var i in rows)
             {
                 var expRec = history.FindExport(i);
-                int cnt = 0;
-                if (!string.IsNullOrWhiteSpace(i.Number)) numCounts.TryGetValue(i.Number.Trim(), out cnt);
                 shown.Add(i);
-                lv.Items.Add(MakeItem(i, expRec, cnt > 1));
+                lv.Items.Add(MakeItem(i, expRec, false));
             }
             foreach (var i in bad) lv.Items.Add(MakeItem(i, null, false));
             lv.EndUpdate();
@@ -1076,7 +1268,9 @@ namespace PiaoMate
         {
             var sel = Selected();
             decimal sum = SumUniqueAmount(sel);
-            string s = "显示 " + shown.Count + " / 共 " + all.Count(i => i.Ok) + " 张；已选 " + sel.Count + " 张，合计 " + sum.ToString("F2", CultureInfo.InvariantCulture) + " 元";
+            string s = "显示 " + shown.Count + " / 共 " + all.Count(i => i.Ok) + " 张";
+            if (hiddenDupCount > 0) s += "（已去重 " + hiddenDupCount + " 份重复副本）";
+            s += "；已选 " + sel.Count + " 张，合计 " + sum.ToString("F2", CultureInfo.InvariantCulture) + " 元";
             long t;
             if (TryTarget(out t))
             {

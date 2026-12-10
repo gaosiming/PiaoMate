@@ -324,6 +324,28 @@ namespace PiaoMate
             }
         }
 
+        /// <summary>手动删除指定的历史记录，重建内存索引并原子写回文件。</summary>
+        public int RemoveRecords(IEnumerable<HistoryRecord> targets)
+        {
+            if (targets == null) return 0;
+            var set = new HashSet<HistoryRecord>(targets.Where(r => r != null));
+            if (set.Count == 0) return 0;
+            lock (sync)
+            {
+                var kept = records.Where(r => !set.Contains(r)).ToList();
+                int removed = records.Count - kept.Count;
+                if (removed == 0) return 0;
+                WriteCompactedLocked(kept);
+                importsByNum.Clear();
+                exportsByNum.Clear();
+                importsByHash.Clear();
+                exportsByHash.Clear();
+                records.Clear();
+                foreach (var r in kept) AddInMemory(r);
+                return removed;
+            }
+        }
+
         public List<HistoryRecord> GetAll()
         {
             lock (sync)
@@ -336,20 +358,22 @@ namespace PiaoMate
 
         void CompactLocked()
         {
-            try
-            {
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                string tmp = path + ".tmp";
-                using (var sw = new StreamWriter(tmp, false, new UTF8Encoding(false)))
-                {
-                    foreach (var r in records) sw.WriteLine(FormatLine(r));
-                }
-                if (File.Exists(path)) File.Replace(tmp, path, null);
-                else File.Move(tmp, path);
-                lastWriteUtc = File.GetLastWriteTimeUtc(path);
-            }
+            try { WriteCompactedLocked(records); }
             catch { }
+        }
+
+        void WriteCompactedLocked(IList<HistoryRecord> list)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            using (var sw = new StreamWriter(tmp, false, new UTF8Encoding(false)))
+            {
+                foreach (var r in list) sw.WriteLine(FormatLine(r));
+            }
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+            lastWriteUtc = File.GetLastWriteTimeUtc(path);
         }
 
         static string FormatLine(HistoryRecord r)
