@@ -66,6 +66,7 @@ namespace PiaoMate
                 string ext = Path.GetExtension(src);
                 if (ext.Equals(".xml", StringComparison.OrdinalIgnoreCase)) return ".xml";
                 if (ext.Equals(".ofd", StringComparison.OrdinalIgnoreCase)) return ".ofd";
+                if (ImageInvoiceParser.IsImagePath(src)) return ext.ToLowerInvariant();
             }
             return ".pdf";
         }
@@ -81,7 +82,7 @@ namespace PiaoMate
 
         static bool HasOtherExtDuplicate(string dir, string stem, string ext)
         {
-            foreach (var e in new[] { ".pdf", ".xml", ".ofd" })
+            foreach (var e in new[] { ".pdf", ".xml", ".ofd", ".jpg", ".jpeg", ".png", ".bmp" })
             {
                 if (e.Equals(ext, StringComparison.OrdinalIgnoreCase)) continue;
                 if (File.Exists(Path.Combine(dir, stem + e))) return true;
@@ -98,7 +99,7 @@ namespace PiaoMate
 
         /// <summary>
         /// 把发票复制到 archiveDir 下的分类子文件夹。includeUnknown 为 true 时，无法识别的 PDF 原名复制到 _未识别。
-        /// 传入 history 时会按发票号（无发票号时按 SHA-256）拦截已导出或已导入的重复发票，并在成功后追加导入记录。
+        /// 传入 history 时会按发票号（无发票号时按 SHA-256）拦截已导出的重复发票；仅有导入记录而无导出记录时允许重新导入归档。
         /// </summary>
         public static List<OrganizeItem> Organize(IEnumerable<Invoice> invoices, string archiveDir, bool includeUnknown = false, InvoiceHistory history = null, string historyNote = "整理")
         {
@@ -129,6 +130,7 @@ namespace PiaoMate
                     string target = Path.Combine(dir, stem + ext);
                     string num = inv.Ok && !string.IsNullOrWhiteSpace(inv.Number) ? inv.Number.Trim() : "";
 
+                    HistoryRecord existingImport = null;
                     if (history != null)
                     {
                         var expRec = history.FindExport(inv, srcHash);
@@ -138,26 +140,7 @@ namespace PiaoMate
                             it.Status = "拦截：已于 " + expRec.Time.ToString("yyyy-MM-dd") + " 导出过";
                             continue;
                         }
-                        var impRec = history.FindImport(inv, srcHash);
-                        if (impRec != null)
-                        {
-                            if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(inv.Path), StringComparison.OrdinalIgnoreCase))
-                            {
-                                it.Target = target;
-                                it.Status = "已在归档位置";
-                                continue;
-                            }
-                            if (File.Exists(target) && Hash(target) == srcHash)
-                            {
-                                it.Target = target;
-                                it.Verified = true;
-                                it.Status = "已存在相同文件";
-                                continue;
-                            }
-                            it.Blocked = true;
-                            it.Status = "拦截：已于 " + impRec.Time.ToString("yyyy-MM-dd") + " 导入过";
-                            continue;
-                        }
+                        existingImport = history.FindImport(inv, srcHash);
                         if (num.Length > 0 ? seenNums.Contains(num) : seenHashes.Contains(srcHash))
                         {
                             if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(inv.Path), StringComparison.OrdinalIgnoreCase))
@@ -215,7 +198,9 @@ namespace PiaoMate
                     {
                         if (num.Length > 0) seenNums.Add(num);
                         else seenHashes.Add(srcHash);
-                        newlyImported.Add(Tuple.Create(inv, srcHash));
+                        // 尚未记录过，或旧导入记录缺少发票号而本次已识别出发票号时才写入，避免重导堆积重复导入记录
+                        if (existingImport == null || (string.IsNullOrWhiteSpace(existingImport.Number) && num.Length > 0))
+                            newlyImported.Add(Tuple.Create(inv, srcHash));
                     }
                 }
                 catch (Exception ex) { it.Status = "失败：" + ex.Message; it.Verified = false; }

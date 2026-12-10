@@ -164,11 +164,32 @@ namespace PiaoMate
                 // 非图片文件时 GDI+ 抛 OutOfMemoryException
                 catch (Exception ex) when (ex is OutOfMemoryException || ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException || ex is System.Runtime.InteropServices.ExternalException) { }
                 if (codes == null) item = Unsupported(path, "不是可识别的图片或 PDF/XML/OFD 文件");
-                else if (codes.Count == 0) item = Unsupported(path, "图片中未识别到二维码");
                 else
                 {
-                    foreach (var r in await RouteCodes(codes, path, ct).ConfigureAwait(false)) { r.Path = path; res.Add(r); }
-                    return;
+                    bool hasUrlQr = codes.Any(c => Downloader.ExtractUrls(c).Count > 0);
+                    if (hasUrlQr)
+                    {
+                        foreach (var r in await RouteCodes(codes, path, ct).ConfigureAwait(false)) { r.Path = path; res.Add(r); }
+                        return;
+                    }
+                    // 无网址二维码时，若为常见图片格式，尝试通过 Windows 离线 OCR 识别为图片发票直接归档
+                    if (ImageInvoiceParser.IsImagePath(path))
+                    {
+                        var imgItem = RoutePdf(path);
+                        if (imgItem.Kind == RouteKind.OrganizePdf) item = imgItem;
+                        else if (codes.Count > 0)
+                        {
+                            foreach (var r in await RouteCodes(codes, path, ct).ConfigureAwait(false)) { r.Path = path; res.Add(r); }
+                            return;
+                        }
+                        else item = Unsupported(path, "图片中未识别到二维码，也未识别为有效发票（" + imgItem.Reason + "）");
+                    }
+                    else if (codes.Count == 0) item = Unsupported(path, "图片中未识别到二维码");
+                    else
+                    {
+                        foreach (var r in await RouteCodes(codes, path, ct).ConfigureAwait(false)) { r.Path = path; res.Add(r); }
+                        return;
+                    }
                 }
             }
             item.Path = path;

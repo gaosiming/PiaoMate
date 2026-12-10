@@ -2,7 +2,7 @@
 
 ![票小秘 PiaoMate：电子发票 PDF 管理小工具（示例数据均为虚构）](docs/images/social-preview.png)
 
-![平台](https://img.shields.io/badge/平台-Windows%2010%2F11-0078D6) ![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4) ![许可协议](https://img.shields.io/badge/许可协议-MIT-green)
+![平台](https://img.shields.io/badge/平台-Windows%2010%2F11-0078D6) ![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4) ![许可协议](https://img.shields.io/badge/许可协议-MIT-green) [![最新版本](https://img.shields.io/github/v/release/gaosiming/PiaoMate?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](../../releases/latest) [![总下载量](https://img.shields.io/github/downloads/gaosiming/PiaoMate/total?label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F)](../../releases)
 
 Windows 桌面小工具，帮你管理电子发票 PDF：凑金额报销、按抬头分类整理、通过链接/二维码下载发票、扫码开票自动填写。单个 exe，免安装。
 

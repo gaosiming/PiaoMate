@@ -324,6 +324,36 @@ namespace PiaoMate
             }
         }
 
+        /// <summary>按发票号或文件 SHA-256 删除指定发票在历史中的所有导入/导出记录，返回删除条数。</summary>
+        public int RemoveByInvoices(IEnumerable<Invoice> invoices, IEnumerable<string> extraHashes = null)
+        {
+            var nums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var inv in invoices ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null) continue;
+                string num = Norm(inv.Number);
+                if (num.Length > 0) nums.Add(num);
+                string h = NormHash(FallbackHash(inv));
+                if (h.Length > 0) hashes.Add(h);
+            }
+            foreach (var h in extraHashes ?? Enumerable.Empty<string>())
+            {
+                string nh = NormHash(h);
+                if (nh.Length > 0) hashes.Add(nh);
+            }
+            if (nums.Count == 0 && hashes.Count == 0) return 0;
+
+            List<HistoryRecord> matched;
+            lock (sync)
+            {
+                matched = records.Where(r =>
+                    (r.Number.Length > 0 && nums.Contains(Norm(r.Number))) ||
+                    (r.Sha256.Length > 0 && hashes.Contains(NormHash(r.Sha256)))).ToList();
+            }
+            return RemoveRecords(matched);
+        }
+
         /// <summary>手动删除指定的历史记录，重建内存索引并原子写回文件。</summary>
         public int RemoveRecords(IEnumerable<HistoryRecord> targets)
         {

@@ -17,6 +17,10 @@ namespace PiaoMate
         public string Error = "";
         public bool Checked;
         public long Cents { get { return (long)Math.Round(Amount * 100m); } }
+        /// <summary>从项目名称中提取并去重后的类目标签列表（如 "*生产生活服务**餐饮服务*餐费" -> ["生产生活服务", "餐饮服务"]）。</summary>
+        public List<string> CategoryTags { get { return InvoiceParser.ExtractCategoryTags(Item); } }
+        /// <summary>用于界面展示的去重类目标签文本。</summary>
+        public string CategoryDisplay { get { return string.Join("、", CategoryTags); } }
 
         /// <summary>鼠标悬停时显示的概要信息。</summary>
         public string Summary()
@@ -30,6 +34,8 @@ namespace PiaoMate
                 if (Number.Length > 0) sb.AppendLine("发票号码：" + Number);
                 if (Date.HasValue) sb.AppendLine("开票日期：" + Date.Value.ToString("yyyy-MM-dd"));
                 if (SellerName.Length > 0) sb.AppendLine("销售方：" + SellerName);
+                string cats = CategoryDisplay;
+                if (cats.Length > 0) sb.AppendLine("类目标签：" + cats);
                 if (Item.Length > 0) sb.AppendLine("项目：" + Item);
             }
             else sb.AppendLine("无法识别：" + Error);
@@ -45,24 +51,140 @@ namespace PiaoMate
         static readonly Regex MoneyRe = new Regex(@"^[¥￥]\s*(-?[\d,]+(\.\d+)?)$");
         static readonly Regex DateRe2 = new Regex(@"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})");
         static readonly Regex DateRe = new Regex(@"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日");
+        static readonly Regex CategoryTagRe = new Regex(@"[*＊]([^*＊;；\r\n]+)[*＊]");
+
+        /// <summary>
+        /// 从项目名称中提取被两个 *（或全角 ＊）包围的类目标签并去重，保持首次出现顺序。
+        /// 例："*生产生活服务**餐饮服务*餐费" -> ["生产生活服务", "餐饮服务"]（末尾未闭合的"餐费"属于明细，不是标签）。
+        /// </summary>
+        public static List<string> ExtractCategoryTags(string item)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(item)) return result;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in CategoryTagRe.Matches(item))
+            {
+                string tag = m.Groups[1].Value.Trim();
+                if (tag.Length > 0 && seen.Add(tag)) result.Add(tag);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 检测项目名称是否疑似被 OCR 漏识了行首 '*'（例如 "生产生活服务*餐饮服务"），
+        /// 若是，返回补全行首 '*' 后的建议项目名并输出推断的类目标签；否则返回 null。
+        /// </summary>
+        public static string SuggestMissingLeadingStarItem(string item, out string suggestedTag)
+        {
+            suggestedTag = "";
+            if (string.IsNullOrWhiteSpace(item)) return null;
+            if (ExtractCategoryTags(item).Count > 0) return null;
+            var segs = item.Split(new[] { '；', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            bool changed = false;
+            var fixedSegs = new List<string>();
+            foreach (var raw in segs)
+            {
+                string s = raw.Trim();
+                int first = s.IndexOfAny(new[] { '*', '＊' });
+                int last = s.LastIndexOfAny(new[] { '*', '＊' });
+                if (first > 0 && first == last && first < s.Length - 1)
+                {
+                    string left = s.Substring(0, first).Trim();
+                    string right = s.Substring(first + 1).Trim();
+                    if (left.Length >= 2 && left.Length <= 20 && right.Length > 0 && !Regex.IsMatch(left, @"\d"))
+                    {
+                        if (suggestedTag.Length == 0) suggestedTag = left;
+                        fixedSegs.Add("*" + left + "*" + right);
+                        changed = true;
+                        continue;
+                    }
+                }
+                fixedSegs.Add(s);
+            }
+            return changed ? string.Join("；", fixedSegs) : null;
+        }
+
+        /// <summary>
+        /// 导入前合规校验：
+        /// 1. 购买方税号非空但不足 18 位 -> 拒收；
+        /// 2. 购买方抬头与已配置公司的标准抬头不一致（同税号不同名，或编辑距离 1~2 的形近错字）-> 拒收。
+        /// 通过返回空字符串；不通过返回明确拒收原因。
+        /// </summary>
+        public static string ValidateForImport(Invoice inv, IList<KeyValuePair<string, string>> knownCompanies)
+        {
+            if (inv == null || !inv.Ok) return "";
+            string tax = (inv.BuyerTaxId ?? "").Trim();
+            string name = (inv.BuyerName ?? "").Trim();
+            if (tax.Length > 0 && tax.Length < 18)
+                return "拒收：购买方税号不足 18 位（当前 " + tax.Length + " 位：" + tax + "），请核对是否为错开发票";
+
+            if (knownCompanies != null && knownCompanies.Count > 0 && name.Length > 0)
+            {
+                // 1. 税号完全命中某已知公司，但抬头文字不一致（如形近错字「究」->「宄」）
+                if (tax.Length > 0)
+                {
+                    foreach (var c in knownCompanies)
+                    {
+                        if (c.Value.Length > 0 && string.Equals(c.Value, tax, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase))
+                                return "拒收：购买方抬头有误（识别为「" + name + "」，标准抬头应为「" + c.Key + "」）";
+                            return "";
+                        }
+                    }
+                }
+                // 2. 抬头未完全匹配任何已知公司，但与某已知公司高度相似（编辑距离 1~2 字，疑似错别字/漏字）
+                bool exact = knownCompanies.Any(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase));
+                if (!exact)
+                {
+                    foreach (var c in knownCompanies)
+                    {
+                        if (c.Key.Length < 4 || name.Length < 4) continue;
+                        int dist = EditDistance(name, c.Key);
+                        int maxDist = c.Key.Length >= 8 ? 2 : 1;
+                        if (dist > 0 && dist <= maxDist)
+                            return "拒收：购买方抬头疑似写错（识别为「" + name + "」，接近「" + c.Key + "」）";
+                    }
+                }
+            }
+            return "";
+        }
+
+        static int EditDistance(string a, string b)
+        {
+            int n = a.Length, m = b.Length;
+            var d = new int[n + 1, m + 1];
+            for (int i = 0; i <= n; i++) d[i, 0] = i;
+            for (int j = 0; j <= m; j++) d[0, j] = j;
+            for (int i = 1; i <= n; i++)
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = char.ToUpperInvariant(a[i - 1]) == char.ToUpperInvariant(b[j - 1]) ? 0 : 1;
+                    d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + cost);
+                }
+            return d[n, m];
+        }
 
         public static Invoice Parse(string path)
         {
             if (XmlInvoiceParser.IsXmlPath(path)) return XmlInvoiceParser.ParseXml(path);
             if (XmlInvoiceParser.IsOfdPath(path)) return XmlInvoiceParser.ParseOfd(path);
+            if (ImageInvoiceParser.IsImagePath(path)) return ImageInvoiceParser.ParseImage(path);
             var inv = new Invoice { Path = path, FileName = System.IO.Path.GetFileName(path) };
             return Read(inv, options => PdfDocument.Open(path, options));
         }
 
-        /// <summary>解析内存中的发票（PDF/XML/OFD，尚未保存到磁盘），返回的 Invoice.Path 为空。</summary>
+        /// <summary>解析内存中的发票（PDF/XML/OFD/图片，尚未保存到磁盘），返回的 Invoice.Path 为空。</summary>
         public static Invoice Parse(byte[] data, string fileName)
         {
             if (XmlInvoiceParser.IsXmlPath(fileName)) return XmlInvoiceParser.ParseXml(data, fileName);
             if (XmlInvoiceParser.IsOfdPath(fileName)) return XmlInvoiceParser.ParseOfd(data, fileName);
+            if (ImageInvoiceParser.IsImagePath(fileName)) return ImageInvoiceParser.ParseImage(data, fileName);
             if (!Downloader.IsPdf(data))
             {
                 if (XmlInvoiceParser.IsOfdBytes(data)) return XmlInvoiceParser.ParseOfd(data, fileName);
                 if (XmlInvoiceParser.IsXmlBytes(data)) return XmlInvoiceParser.ParseXml(data, fileName);
+                if (ImageInvoiceParser.IsImageBytes(data)) return ImageInvoiceParser.ParseImage(data, fileName);
             }
             var inv = new Invoice { Path = "", FileName = fileName ?? "" };
             return Read(inv, options => PdfDocument.Open(data, options));
@@ -153,6 +275,12 @@ namespace PiaoMate
             var ids = ws.Where(w => TaxRe.IsMatch(w.T) && !Regex.IsMatch(w.T, @"^\d{20}$")).ToList();
             var buyerId = ids.Where(w => w.L < half).OrderBy(w => w.L).FirstOrDefault();
             inv.BuyerTaxId = buyerId.T ?? "";
+            // 兜底：若左半页未找到 18 位完整税号，尝试把同行相邻词拼接后再匹配 18 位统一社会信用代码（防 PDF 拆词）
+            if (inv.BuyerTaxId.Length != 18)
+            {
+                string merged18 = FindMerged18TaxId(ws, half);
+                if (merged18.Length == 18) inv.BuyerTaxId = merged18;
+            }
 
             // 项目名称：位于表头"项目名称"之下、"合 计"行之上、"单位"列左侧，以 * 开头的行，续行拼接
             inv.Item = ItemNames(ws);
@@ -162,6 +290,25 @@ namespace PiaoMate
             if (ws.Count == 0) { inv.Ok = false; inv.Error = "PDF 中没有可提取的文字（可能是扫描件/图片）"; }
             else if (inv.Amount == 0) { inv.Ok = false; inv.Error = "未识别到价税合计金额（可能不是发票）"; }
             else inv.Ok = true;
+        }
+
+        static string FindMerged18TaxId(List<W> ws, double half)
+        {
+            var left = ws.Where(w => w.L < half).OrderByDescending(w => Math.Round(w.B)).ThenBy(w => w.L).ToList();
+            var lines = new List<List<W>>();
+            foreach (var w in left)
+            {
+                var line = lines.FirstOrDefault(l => Math.Abs(l[0].B - w.B) < 3.5);
+                if (line != null) line.Add(w);
+                else lines.Add(new List<W> { w });
+            }
+            foreach (var l in lines)
+            {
+                string joined = string.Concat(l.OrderBy(x => x.L).Select(x => x.T));
+                var m = Regex.Match(joined, @"(?<![0-9A-Za-z])([0-9A-Z]{18})(?![0-9A-Za-z])");
+                if (m.Success) return m.Groups[1].Value;
+            }
+            return "";
         }
 
         static string NameIn(List<W> ws, double lo, double hi)

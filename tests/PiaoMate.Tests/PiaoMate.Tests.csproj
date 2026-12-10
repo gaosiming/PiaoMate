@@ -11,7 +11,7 @@
     <Reference Include="System.Web.Extensions" />
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Drawing" />
-    <Compile Include="..\..\src\InvoiceParser.cs;..\..\src\XmlInvoiceParser.cs;..\..\src\Matcher.cs;..\..\src\Exporter.cs;..\..\src\Settings.cs;..\..\src\Organizer.cs;..\..\src\Downloader.cs;..\..\src\SiteAdapters.cs;..\..\src\InvoiceHistory.cs;..\..\src\InputRouter.cs;..\..\src\MainImporter.cs;..\..\src\RootScanner.cs;..\..\src\Updater.cs" />
+    <Compile Include="..\..\src\InvoiceParser.cs;..\..\src\XmlInvoiceParser.cs;..\..\src\OcrCache.cs;..\..\src\ImageInvoiceParser.cs;..\..\src\Matcher.cs;..\..\src\Exporter.cs;..\..\src\Settings.cs;..\..\src\Organizer.cs;..\..\src\Downloader.cs;..\..\src\SiteAdapters.cs;..\..\src\InvoiceHistory.cs;..\..\src\InputRouter.cs;..\..\src\MainImporter.cs;..\..\src\RootScanner.cs;..\..\src\Updater.cs" />
     <EmbeddedResource Include="..\..\docs\免责声明.md" LogicalName="免责声明.md" />
   </ItemGroup>
 </Project>

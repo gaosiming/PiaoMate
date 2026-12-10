@@ -9,6 +9,8 @@ obj/
 PiaoMate.config
 PiaoMate.history.tsv
 PiaoMate.history.tsv.tmp
+PiaoMate.ocr.tsv
+PiaoMate.ocr.tsv.tmp
 
 # 内部版内置公司信息（只提交示例）
 internal/*

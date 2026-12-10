@@ -227,7 +227,7 @@ namespace PiaoMate
 
         void HandleOrganizePdf(RouteItem item, ImportSummary summary, List<Invoice> localInvoices, HashSet<string> seenLocalPaths)
         {
-            if (item.Gate != GateState.None)
+            if (item.Gate == GateState.Exported)
             {
                 summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = item.Invoice, Detail = FormatGateReason(item) });
                 return;
@@ -238,6 +238,12 @@ namespace PiaoMate
             if (inv == null || !inv.Ok)
             {
                 summary.Failed.Add(new ImportEntry { Source = item.Source, Invoice = inv, Detail = "不是可识别的发票：" + (inv != null ? inv.Error : "") });
+                return;
+            }
+            string reject = InvoiceParser.ValidateForImport(inv, cfg.Companies);
+            if (reject.Length > 0)
+            {
+                summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = inv, Detail = reject });
                 return;
             }
             localInvoices.Add(inv);
@@ -263,7 +269,7 @@ namespace PiaoMate
 
         async Task HandleDownloadUrl(RouteItem item, string archiveDir, ImportSummary summary, HashSet<string> seenBrowserUrls, CancellationToken ct)
         {
-            if (item.Gate != GateState.None)
+            if (item.Gate == GateState.Exported)
             {
                 summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = item.Invoice, Detail = FormatGateReason(item) });
                 return;
@@ -275,9 +281,19 @@ namespace PiaoMate
                 var outcome = await downloader.FromText(url, tempDir, ct).ConfigureAwait(false);
                 if (outcome.Pdfs.Count > 0)
                 {
-                    // 下载页/开票平台链接在路由阶段拿不到 PDF，下载后在这里补做历史门禁
-                    var invs = outcome.Pdfs.Select(InvoiceParser.Parse)
-                        .Where(inv => !BlockedByHistory(item.Source, inv, summary)).ToList();
+                    // 下载页/开票平台链接在路由阶段拿不到 PDF，下载后在这里补做历史门禁与合规校验
+                    var invs = new List<Invoice>();
+                    foreach (var dlInv in outcome.Pdfs.Select(InvoiceParser.Parse))
+                    {
+                        if (BlockedByHistory(item.Source, dlInv, summary)) continue;
+                        string reject = InvoiceParser.ValidateForImport(dlInv, cfg.Companies);
+                        if (reject.Length > 0)
+                        {
+                            summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = dlInv, Detail = reject });
+                            continue;
+                        }
+                        invs.Add(dlInv);
+                    }
                     var orgRes = Organizer.Organize(invs, archiveDir, includeUnknown: true, history: history, historyNote: "下载");
                     Organizer.WriteIndex(orgRes, DateTime.Now);
                     foreach (var r in orgRes)
@@ -317,9 +333,9 @@ namespace PiaoMate
         bool BlockedByHistory(string source, Invoice inv, ImportSummary summary)
         {
             string hash = Organizer.Hash(inv.Path);
-            var item = new RouteItem { Invoice = inv, ExportRecord = history.FindExport(inv, hash), ImportRecord = history.FindImport(inv, hash) };
-            item.Gate = item.ExportRecord != null ? GateState.Exported : item.ImportRecord != null ? GateState.Imported : GateState.None;
-            if (item.Gate == GateState.None) return false;
+            var exp = history.FindExport(inv, hash);
+            if (exp == null) return false;
+            var item = new RouteItem { Invoice = inv, ExportRecord = exp, Gate = GateState.Exported };
             summary.Blocked.Add(new ImportEntry { Source = source, Invoice = inv, Detail = FormatGateReason(item) });
             return true;
         }
@@ -357,11 +373,11 @@ namespace PiaoMate
 
         /// <summary>
         /// 筛选允许移入回收站的已导入源文件：
-        /// 1. 位于发票根目录以外（!Settings.IsSameOrUnder）；
+        /// 1. 位于发票根目录以外（!Settings.IsSameOrUnder），或位于导出目录（exportDir）之内；
         /// 2. 已归档且 Verified=true、尚未删除、源文件与目标文件均存在且不是同一路径；
         /// 3. 源文件与归档目标的 SHA-256 校验完全一致。
         /// </summary>
-        public static List<OrganizeItem> SelectRecyclableSources(IEnumerable<OrganizeItem> items, string rootDir)
+        public static List<OrganizeItem> SelectRecyclableSources(IEnumerable<OrganizeItem> items, string rootDir, string exportDir = null)
         {
             var result = new List<OrganizeItem>();
             if (items == null || string.IsNullOrWhiteSpace(rootDir)) return result;
@@ -370,7 +386,8 @@ namespace PiaoMate
             {
                 if (it == null || !it.Verified || it.SourceDeleted) continue;
                 if (string.IsNullOrWhiteSpace(it.Source) || string.IsNullOrWhiteSpace(it.Target)) continue;
-                if (Settings.IsSameOrUnder(it.Source, rootDir)) continue;
+                bool inExport = !string.IsNullOrWhiteSpace(exportDir) && Settings.IsSameOrUnder(it.Source, exportDir);
+                if (Settings.IsSameOrUnder(it.Source, rootDir) && !inExport) continue;
                 string srcFull = SafeFullPath(it.Source);
                 string dstFull = SafeFullPath(it.Target);
                 if (srcFull.Length == 0 || dstFull.Length == 0) continue;
@@ -395,9 +412,10 @@ namespace PiaoMate
             IEnumerable<OrganizeItem> items,
             string rootDir,
             Func<IReadOnlyList<OrganizeItem>, bool> confirm,
-            Action<string> delete = null)
+            Action<string> delete = null,
+            string exportDir = null)
         {
-            var candidates = SelectRecyclableSources(items, rootDir);
+            var candidates = SelectRecyclableSources(items, rootDir, exportDir);
             if (candidates.Count == 0) return 0;
             if (confirm == null || !confirm(candidates)) return 0;
             return Organizer.DeleteSources(candidates, delete ?? Organizer.RecycleBin);

@@ -34,6 +34,12 @@ namespace PiaoMate
         CheckBox chkRecurse, chkDate;
         DateTimePicker dtFrom, dtTo;
         ComboBox cmbCompany;
+        Button btnCategory, btnClearCategory;
+        ToolStripDropDown categoryDropDown;
+        CheckedListBox clbCategory;
+        readonly HashSet<string> selectedCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly List<string> availableCategories = new List<string>();
+        bool suppressCategory;
         ListView lv;
         Label lblStatus;
         Panel dropPanel;
@@ -112,6 +118,7 @@ namespace PiaoMate
                 updateCts = null;
             }
             if (disposing) dirTip.Dispose();
+            if (disposing && categoryDropDown != null) { categoryDropDown.Dispose(); categoryDropDown = null; }
             base.Dispose(disposing);
         }
 
@@ -189,6 +196,13 @@ namespace PiaoMate
             txtCName = new TextBox { Width = 220 };
             txtCTax = new TextBox { Width = 170 };
             row1.Controls.Add(chkDate); row1.Controls.Add(dtFrom); row1.Controls.Add(L("至")); row1.Controls.Add(dtTo);
+            var lblCat = L("类目标签："); lblCat.Margin = new Padding(12, 6, 3, 3);
+            btnCategory = new Button { Text = "全部（不筛选） ▾", AutoSize = true, MaximumSize = new Size(260, 0), AutoEllipsis = true };
+            btnCategory.Click += (s, e) => ShowCategoryDropDown();
+            btnClearCategory = new Button { Text = "清空", AutoSize = true, Enabled = false };
+            btnClearCategory.Click += (s, e) => ClearCategoryFilter();
+            row1.Controls.Add(lblCat); row1.Controls.Add(btnCategory); row1.Controls.Add(btnClearCategory);
+            InitCategoryDropDown();
             row2.Controls.Add(L("公司抬头："));  row2.Controls.Add(cmbCompany);
             lblCName = L("公司名称："); lblCTax = L("税号：");
             row2.Controls.Add(lblCName); row2.Controls.Add(txtCName);
@@ -267,6 +281,7 @@ namespace PiaoMate
             lv.Columns.Add(new ColumnHeader { Name = "buyer", Text = "公司抬头(购买方)", Width = 210 });
             lv.Columns.Add(new ColumnHeader { Name = "tax", Text = "税号", Width = 150 });
             lv.Columns.Add(new ColumnHeader { Name = "dir", Text = "所在目录", Width = 180 });
+            lv.Columns.Add(new ColumnHeader { Name = "category", Text = "类目标签", Width = 150 });
             lv.Columns.Add(new ColumnHeader { Name = "item", Text = "项目名称", Width = 180 });
             lv.Columns.Add(new ColumnHeader { Name = "file", Text = "文件名 / 状态", Width = 280 });
             ApplyColumnOrder(lv, cfg.MainColOrder);
@@ -291,12 +306,20 @@ namespace PiaoMate
             var miAddCompany = new ToolStripMenuItem("添加到公司抬头筛选");
             miAddCompany.Click += (s, e) => AddCompaniesToFilter(lv.SelectedItems.Cast<ListViewItem>().Select(i => (Invoice)i.Tag));
             menu.Items.Add(miAddCompany);
+            var miReOcr = new ToolStripMenuItem("重新识别图片（刷新 OCR）");
+            miReOcr.Click += (s, e) => RefreshSelectedImagesOcr();
+            menu.Items.Add(miReOcr);
+            menu.Items.Add(new ToolStripSeparator());
+            var miDeleteInv = new ToolStripMenuItem("删除所选发票…");
+            miDeleteInv.Click += (s, e) => DeleteSelectedInvoices();
+            menu.Items.Add(miDeleteInv);
             menu.Opening += (s, e) =>
             {
                 if (lv.SelectedItems.Count == 0) { e.Cancel = true; return; }
-                miAddCompany.Enabled = lv.SelectedItems.Cast<ListViewItem>()
-                    .Select(i => i.Tag as Invoice)
-                    .Any(inv => inv != null && inv.Ok && !string.IsNullOrWhiteSpace(inv.BuyerName));
+                var selInvs = lv.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag as Invoice).Where(x => x != null).ToList();
+                miAddCompany.Enabled = selInvs.Any(inv => inv.Ok && !string.IsNullOrWhiteSpace(inv.BuyerName));
+                miReOcr.Enabled = selInvs.Any(inv => ImageInvoiceParser.IsImagePath(inv.Path));
+                miDeleteInv.Enabled = selInvs.Count > 0;
             };
             lv.ContextMenuStrip = menu;
             root.Controls.Add(lv, 0, 4);
@@ -438,7 +461,7 @@ namespace PiaoMate
                 await RunImport(
                     (importer, ct) => importer.ImportClipboard(input, ct),
                     summary => MainImporter.RecycleVerifiedSources(summary.LocalOrganized, cfg.RootDir,
-                        c => ConfirmRecycle(c, "发票根目录之外"), Organizer.RecycleBin));
+                        c => ConfirmRecycle(c, "发票根目录之外或导出目录"), Organizer.RecycleBin, cfg.EffectiveExportDir));
             }
             finally { if (input.Image != null) input.Image.Dispose(); }
             if (rootChanged && !IsDisposed) StartRootScan();
@@ -478,6 +501,11 @@ namespace PiaoMate
 
             int recycled = recycle(summary);
             lblStatus.Text = summary.FormatStatusLine(recycled);
+            var importedImgs = summary.Imported
+                .Where(e => e.Invoice != null && !string.IsNullOrEmpty(e.Target) && ImageInvoiceParser.IsImagePath(e.Target))
+                .Select(e => { e.Invoice.Path = e.Target; return e.Invoice; })
+                .ToList();
+            if (importedImgs.Count > 0) PromptConfirmOcrCategoryFixes(importedImgs);
             if (summary.HasAnyChange) Scan();
 
             if (summary.HasIssues || summary.Imported.Count > 0 || summary.Skipped.Count > 0)
@@ -533,6 +561,101 @@ namespace PiaoMate
             if (rootChanged) StartRootScan();
         }
 
+        /// <summary>
+        /// 将指定发票文件移入回收站，并同步清除这些发票在导入导出历史及图片 OCR 缓存中的全部记录。
+        /// 仅对成功移入回收站（或文件已不存在）的发票清理系统记录，避免文件删除失败时记录失步。
+        /// </summary>
+        internal static List<Invoice> DeleteInvoices(
+            IEnumerable<Invoice> targets,
+            InvoiceHistory hist,
+            OcrCache ocrCache,
+            Action<string> recycleFile,
+            out int removedHistoryCount,
+            out List<string> failed)
+        {
+            removedHistoryCount = 0;
+            failed = new List<string>();
+            var deleted = new List<Invoice>();
+            var deletedHashes = new List<string>();
+            Action<string> del = recycleFile ?? Organizer.RecycleBin;
+
+            foreach (var inv in targets ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null) continue;
+                string hash = "";
+                try { if (!string.IsNullOrEmpty(inv.Path) && File.Exists(inv.Path)) hash = Organizer.Hash(inv.Path); }
+                catch { }
+                try
+                {
+                    if (!string.IsNullOrEmpty(inv.Path) && File.Exists(inv.Path))
+                        del(inv.Path);
+                    deleted.Add(inv);
+                    if (hash.Length > 0) deletedHashes.Add(hash);
+                }
+                catch (Exception ex)
+                {
+                    failed.Add((inv.FileName ?? inv.Path) + "：" + ex.Message);
+                }
+            }
+
+            if (deleted.Count > 0)
+            {
+                if (hist != null)
+                {
+                    hist.ReloadIfChanged();
+                    removedHistoryCount = hist.RemoveByInvoices(deleted, deletedHashes);
+                }
+                if (ocrCache != null)
+                {
+                    foreach (var h in deletedHashes) ocrCache.Remove(h);
+                }
+            }
+            return deleted;
+        }
+
+        void DeleteSelectedInvoices()
+        {
+            var targets = lv.SelectedItems.Cast<ListViewItem>()
+                .Select(i => i.Tag as Invoice)
+                .Where(inv => inv != null)
+                .ToList();
+            if (targets.Count == 0) return;
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("确定要删除选中的 " + targets.Count + " 张发票吗？");
+            sb.AppendLine();
+            foreach (var inv in targets.Take(8))
+            {
+                string label = inv.Ok && inv.Number.Length > 0
+                    ? inv.Number + "（" + inv.Amount.ToString("F2", CultureInfo.InvariantCulture) + " 元，" + inv.FileName + "）"
+                    : inv.FileName;
+                sb.AppendLine("  · " + label);
+            }
+            if (targets.Count > 8) sb.AppendLine("  ……等共 " + targets.Count + " 张");
+            sb.AppendLine();
+            sb.Append("此操作将：\n1. 把所选发票文件移入系统回收站；\n2. 清除这些发票号在「导入导出记录」及图片 OCR 缓存中的全部系统记录。");
+
+            if (MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+
+            int removedHist;
+            List<string> failed;
+            var deleted = DeleteInvoices(targets, history, OcrCache.Default, Organizer.RecycleBin, out removedHist, out failed);
+            if (deleted.Count > 0)
+            {
+                var delSet = new HashSet<Invoice>(deleted);
+                all.RemoveAll(i => delSet.Contains(i));
+                RefreshAvailableCategories();
+                Refilter();
+                lblStatus.Text += "    （已移入回收站 " + deleted.Count + " 张，清除系统记录 " + removedHist + " 条）";
+            }
+            if (failed.Count > 0 && !IsDisposed)
+            {
+                MessageBox.Show(this, "以下发票删除失败（其系统记录已保留）：\n\n" + string.Join("\n", failed.Take(10)),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         void CopyPaths()
         {
             var paths = lv.SelectedItems.Cast<ListViewItem>().Select(i => ((Invoice)i.Tag).Path).ToArray();
@@ -583,7 +706,7 @@ namespace PiaoMate
             // 旧列表属于原来的目录，清掉以免被导出到新位置
             if (scanCts != null) scanCts.Cancel();
             bar.Visible = false; btnScan.Enabled = true;
-            all.Clear(); Refilter();
+            all.Clear(); RefreshAvailableCategories(); Refilter();
             ShowDirs();
             SaveFromUi(); cfg.Save();
             return true;
@@ -910,9 +1033,21 @@ namespace PiaoMate
             if (cts.IsCancellationRequested) return;
             foreach (var r in results) r.Checked = keep.Contains(r.Path);
             all.Clear(); all.AddRange(results);
+            RefreshAvailableCategories();
             bar.Visible = false; btnScan.Enabled = true;
             Refilter();
             PromptCleanDuplicatesIfAny();
+            // 全量递归扫描完成后，后台清理超过宽限期且已不存在的孤儿 OCR 缓存
+            if (recurse && OcrCache.Default.Count > 0)
+            {
+                var imgPaths = results.Where(r => ImageInvoiceParser.IsImagePath(r.Path)).Select(r => r.Path).ToList();
+                _ = Task.Run(() =>
+                {
+                    var alive = new List<string>();
+                    foreach (var p in imgPaths) { try { if (File.Exists(p)) alive.Add(Organizer.Hash(p)); } catch { } }
+                    OcrCache.Default.PruneOrphans(alive);
+                });
+            }
             int bad = all.Count(i => !i.Ok);
             if (bad > 0) lblStatus.Text += "    （" + bad + " 个文件无法识别，已灰色显示）";
             if (all.Count == 0) lblStatus.Text = "发票目录中还没有发票文件，可直接拖入/粘贴发票或链接，也可用顶部的「整理发票」「下载发票」添加。";
@@ -920,23 +1055,232 @@ namespace PiaoMate
 
         internal static List<string> EnumeratePdfs(string dir, bool recurse)
         {
+            Func<string, bool> isSupported = f => XmlInvoiceParser.IsInvoicePath(f) || ImageInvoiceParser.IsImagePath(f);
             var list = new List<string>();
             try
             {
-                if (!recurse) list.AddRange(Directory.GetFiles(dir).Where(XmlInvoiceParser.IsInvoicePath));
+                if (!recurse) list.AddRange(Directory.GetFiles(dir).Where(isSupported));
                 else
                 {
                     var stack = new Stack<string>(); stack.Push(dir);
                     while (stack.Count > 0)
                     {
                         string d = stack.Pop();
-                        try { list.AddRange(Directory.GetFiles(d).Where(XmlInvoiceParser.IsInvoicePath)); } catch { }
+                        try { list.AddRange(Directory.GetFiles(d).Where(isSupported)); } catch { }
                         try { foreach (var s in Directory.GetDirectories(d)) stack.Push(s); } catch { }
                     }
                 }
             }
             catch { }
             return list;
+        }
+
+        async void RefreshSelectedImagesOcr()
+        {
+            var targets = lv.SelectedItems.Cast<ListViewItem>()
+                .Select(i => i.Tag as Invoice)
+                .Where(inv => inv != null && ImageInvoiceParser.IsImagePath(inv.Path) && File.Exists(inv.Path))
+                .ToList();
+            if (targets.Count == 0) return;
+            lblStatus.Text = "正在重新识别 " + targets.Count + " 张图片发票…";
+            var refreshed = await Task.Run(() =>
+            {
+                var map = new Dictionary<Invoice, Invoice>();
+                foreach (var old in targets)
+                {
+                    var neu = ImageInvoiceParser.ParseImage(old.Path, OcrCache.Default, forceRefresh: true);
+                    neu.Checked = old.Checked;
+                    map[old] = neu;
+                }
+                return map;
+            });
+            if (IsDisposed) return;
+            foreach (var kv in refreshed)
+            {
+                int idx = all.IndexOf(kv.Key);
+                if (idx >= 0) all[idx] = kv.Value;
+            }
+            PromptConfirmOcrCategoryFixes(refreshed.Values);
+            RefreshAvailableCategories();
+            Refilter();
+        }
+
+        /// <summary>将一批图片发票中疑似漏识行首 '*' 的项目名补全并更新到 OCR 缓存，返回修正张数。</summary>
+        internal static int ApplyOcrCategoryFixes(IEnumerable<Invoice> invoices, OcrCache cache)
+        {
+            int count = 0;
+            foreach (var inv in invoices ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null || !inv.Ok || !ImageInvoiceParser.IsImagePath(inv.Path)) continue;
+                string tag;
+                string fixedItem = InvoiceParser.SuggestMissingLeadingStarItem(inv.Item, out tag);
+                if (fixedItem == null) continue;
+                inv.Item = fixedItem;
+                count++;
+                if (cache != null && !string.IsNullOrEmpty(inv.Path) && File.Exists(inv.Path))
+                {
+                    try { cache.Put(Organizer.Hash(inv.Path), inv); }
+                    catch { }
+                }
+            }
+            return count;
+        }
+
+        void PromptConfirmOcrCategoryFixes(IEnumerable<Invoice> candidates)
+        {
+            if (IsDisposed) return;
+            var fixList = new List<Tuple<Invoice, string, string>>();
+            foreach (var inv in candidates ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null || !inv.Ok || !ImageInvoiceParser.IsImagePath(inv.Path)) continue;
+                string tag;
+                string fixedItem = InvoiceParser.SuggestMissingLeadingStarItem(inv.Item, out tag);
+                if (fixedItem != null) fixList.Add(Tuple.Create(inv, fixedItem, tag));
+            }
+            if (fixList.Count == 0) return;
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("检测到 " + fixList.Count + " 张图片发票的 OCR 识别结果疑似漏掉了项目行首的「*」号：");
+            sb.AppendLine();
+            foreach (var x in fixList.Take(8))
+            {
+                sb.AppendLine("  · " + x.Item1.FileName);
+                sb.AppendLine("    原识别：" + x.Item1.Item);
+                sb.AppendLine("    建议补全：" + x.Item2 + "（类目标签：" + x.Item3 + "）");
+            }
+            if (fixList.Count > 8) sb.AppendLine("  ……等共 " + fixList.Count + " 张");
+            sb.AppendLine();
+            sb.Append("是否确认按以上建议补全类目标签并保存到本地识别缓存？");
+
+            if (MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
+                ApplyOcrCategoryFixes(fixList.Select(x => x.Item1), OcrCache.Default);
+        }
+
+        // ---------- 类目标签多选筛选 ----------
+        void InitCategoryDropDown()
+        {
+            var panel = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Size = new Size(260, 240), Padding = new Padding(4) };
+            panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var barTop = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 0, 0, 4) };
+            var bAllCat = new Button { Text = "全选", AutoSize = true };
+            var bClrCat = new Button { Text = "清空", AutoSize = true };
+            bAllCat.Click += (s, e) =>
+            {
+                suppressCategory = true;
+                selectedCategories.Clear();
+                for (int i = 0; i < clbCategory.Items.Count; i++)
+                {
+                    clbCategory.SetItemChecked(i, true);
+                    if (i < availableCategories.Count) selectedCategories.Add(availableCategories[i]);
+                }
+                suppressCategory = false;
+                UpdateCategoryButtonText();
+                Refilter();
+            };
+            bClrCat.Click += (s, e) => ClearCategoryFilter();
+            barTop.Controls.Add(bAllCat); barTop.Controls.Add(bClrCat);
+
+            clbCategory = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle };
+            clbCategory.ItemCheck += (s, e) =>
+            {
+                if (suppressCategory || e.Index < 0 || e.Index >= availableCategories.Count) return;
+                string tag = availableCategories[e.Index];
+                if (e.NewValue == CheckState.Checked) selectedCategories.Add(tag);
+                else selectedCategories.Remove(tag);
+                BeginInvoke((Action)(() => { if (!IsDisposed) { UpdateCategoryButtonText(); Refilter(); } }));
+            };
+            panel.Controls.Add(barTop, 0, 0);
+            panel.Controls.Add(clbCategory, 0, 1);
+
+            var host = new ToolStripControlHost(panel) { Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = false, Size = panel.Size };
+            categoryDropDown = new ToolStripDropDown { Padding = Padding.Empty };
+            categoryDropDown.Items.Add(host);
+        }
+
+        void RefreshAvailableCategories()
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            int dummy;
+            foreach (var inv in DeduplicateInvoices(all, out dummy))
+            {
+                foreach (var tag in inv.CategoryTags)
+                {
+                    int c; counts.TryGetValue(tag, out c); counts[tag] = c + 1;
+                }
+            }
+            availableCategories.Clear();
+            availableCategories.AddRange(counts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.CurrentCulture).Select(kv => kv.Key));
+            selectedCategories.RemoveWhere(t => !counts.ContainsKey(t));
+
+            if (clbCategory != null)
+            {
+                suppressCategory = true;
+                clbCategory.Items.Clear();
+                foreach (var tag in availableCategories)
+                {
+                    int idx = clbCategory.Items.Add(tag + "（" + counts[tag] + "）");
+                    if (selectedCategories.Contains(tag)) clbCategory.SetItemChecked(idx, true);
+                }
+                suppressCategory = false;
+            }
+            UpdateCategoryButtonText();
+        }
+
+        void ShowCategoryDropDown()
+        {
+            if (availableCategories.Count == 0)
+            {
+                MessageBox.Show(this, "当前发票列表中尚未识别到任何类目标签（格式如 *生产生活服务*）。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            categoryDropDown.Show(btnCategory, new Point(0, btnCategory.Height));
+        }
+
+        void ClearCategoryFilter()
+        {
+            if (selectedCategories.Count == 0) return;
+            selectedCategories.Clear();
+            if (clbCategory != null)
+            {
+                suppressCategory = true;
+                for (int i = 0; i < clbCategory.Items.Count; i++) clbCategory.SetItemChecked(i, false);
+                suppressCategory = false;
+            }
+            UpdateCategoryButtonText();
+            Refilter();
+        }
+
+        void UpdateCategoryButtonText()
+        {
+            if (btnCategory == null) return;
+            if (selectedCategories.Count == 0)
+            {
+                btnCategory.Text = "全部（不筛选） ▾";
+                dirTip.SetToolTip(btnCategory, "按类目标签筛选（可多选，标签间为「或」关系，与公司筛选为「且」关系）");
+            }
+            else
+            {
+                var ordered = availableCategories.Where(t => selectedCategories.Contains(t)).ToList();
+                if (ordered.Count == 0) ordered = selectedCategories.ToList();
+                string preview = string.Join("、", ordered.Take(2));
+                btnCategory.Text = ordered.Count <= 2 ? preview + " ▾" : "已选 " + ordered.Count + " 项（" + preview + "…） ▾";
+                dirTip.SetToolTip(btnCategory, "已选类目标签（满足任一即可）：\n" + string.Join("、", ordered));
+            }
+            if (btnClearCategory != null) btnClearCategory.Enabled = selectedCategories.Count > 0;
+            if (fitFilter != null) fitFilter();
+        }
+
+        /// <summary>类目标签筛选：未选任何标签时全部通过；选中多个标签时，发票命中任一标签即通过（OR 关系）。</summary>
+        internal static bool MatchesCategoryFilter(Invoice inv, ICollection<string> selectedTags)
+        {
+            if (selectedTags == null || selectedTags.Count == 0) return true;
+            if (inv == null || !inv.Ok) return false;
+            var tags = inv.CategoryTags;
+            if (tags.Count == 0) return false;
+            foreach (var t in tags)
+                if (selectedTags.Contains(t)) return true;
+            return false;
         }
 
         // ---------- 筛选 / 显示 ----------
@@ -952,18 +1296,17 @@ namespace PiaoMate
             if (m >= 1 && m <= cfg.Companies.Count)
             {
                 var c = cfg.Companies[m - 1];
-                return (c.Value.Length > 0 && string.Equals(i.BuyerTaxId, c.Value, StringComparison.OrdinalIgnoreCase))
+                bool okComp = (c.Value.Length > 0 && string.Equals(i.BuyerTaxId, c.Value, StringComparison.OrdinalIgnoreCase))
                     || string.Equals(i.BuyerName, c.Key, StringComparison.OrdinalIgnoreCase);
+                if (!okComp) return false;
             }
-            if (m == cfg.Companies.Count + 1)
+            else if (m == cfg.Companies.Count + 1)
             {
                 string n = txtCName.Text.Trim(), t = txtCTax.Text.Trim();
-                if (n.Length == 0 && t.Length == 0) return true;
-                bool okN = n.Length == 0 || i.BuyerName.Contains(n);
-                bool okT = t.Length == 0 || string.Equals(i.BuyerTaxId, t, StringComparison.OrdinalIgnoreCase);
-                return okN && okT;
+                if (n.Length > 0 && !i.BuyerName.Contains(n)) return false;
+                if (t.Length > 0 && !string.Equals(i.BuyerTaxId, t, StringComparison.OrdinalIgnoreCase)) return false;
             }
-            return true;
+            return MatchesCategoryFilter(i, selectedCategories);
         }
 
         internal class DuplicateGroup
@@ -1158,7 +1501,8 @@ namespace PiaoMate
             if (string.Equals(ext, ".pdf", StringComparison.OrdinalIgnoreCase)) return 0;
             if (string.Equals(ext, ".ofd", StringComparison.OrdinalIgnoreCase)) return 1;
             if (string.Equals(ext, ".xml", StringComparison.OrdinalIgnoreCase)) return 2;
-            return 3;
+            if (ImageInvoiceParser.IsImagePath(path)) return 3;
+            return 4;
         }
 
         void Refilter()
@@ -1198,6 +1542,7 @@ namespace PiaoMate
                 it.SubItems.Add(i.BuyerName);
                 it.SubItems.Add(i.BuyerTaxId);
                 it.SubItems.Add(dir);
+                it.SubItems.Add(i.CategoryDisplay);
                 it.SubItems.Add(i.Item);
                 string fileStatus = i.FileName;
                 if (expRec != null) { fileStatus += " 【已导出 " + expRec.Time.ToString("yyyy-MM-dd") + "】"; it.ForeColor = Color.Firebrick; }
@@ -1212,7 +1557,7 @@ namespace PiaoMate
             else
             {
                 it.SubItems.Add(""); it.SubItems.Add(""); it.SubItems.Add(""); it.SubItems.Add("（无法识别）");
-                it.SubItems.Add(""); it.SubItems.Add(dir); it.SubItems.Add("");
+                it.SubItems.Add(""); it.SubItems.Add(dir); it.SubItems.Add(""); it.SubItems.Add("");
                 it.SubItems.Add(i.FileName + " — " + i.Error);
                 it.ForeColor = SystemColors.GrayText;
                 it.ToolTipText = i.Summary();
@@ -1231,7 +1576,8 @@ namespace PiaoMate
                 case 4: c = string.Compare(a.BuyerName, b.BuyerName, StringComparison.CurrentCulture); break;
                 case 5: c = string.CompareOrdinal(a.BuyerTaxId, b.BuyerTaxId); break;
                 case 6: c = string.Compare(Path.GetDirectoryName(a.Path) ?? "", Path.GetDirectoryName(b.Path) ?? "", StringComparison.CurrentCultureIgnoreCase); break;
-                case 7: c = string.Compare(a.Item, b.Item, StringComparison.CurrentCulture); break;
+                case 7: c = string.Compare(a.CategoryDisplay, b.CategoryDisplay, StringComparison.CurrentCulture); break;
+                case 8: c = string.Compare(a.Item, b.Item, StringComparison.CurrentCulture); break;
                 default: c = string.Compare(a.FileName, b.FileName, StringComparison.CurrentCulture); break;
             }
             if (c == 0) c = string.Compare(a.FileName, b.FileName, StringComparison.CurrentCulture);
@@ -1437,6 +1783,7 @@ namespace PiaoMate
                     }
                 }
                 foreach (var i in sel) all.Remove(i);
+                RefreshAvailableCategories();
                 SaveFromUi(); cfg.Save();
                 Refilter();
                 Process.Start("explorer.exe", "\"" + dest + "\"");

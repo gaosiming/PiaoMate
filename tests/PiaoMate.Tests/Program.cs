@@ -146,6 +146,8 @@ static class T
         XmlAndOfdTests(f1, f2).GetAwaiter().GetResult();
         UpdaterTests().GetAwaiter().GetResult();
         DedupAndHistoryDeleteTests(f1, f2);
+        CategoryTagTests();
+        ImageOcrAndCacheTests(f1).GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -916,10 +918,12 @@ static class T
         Eq("已复制", r1[0].Status, "首次整理成功");
         Eq(true, h3.FindImport(a) != null, "整理后写入导入记录");
 
-        // 删除归档文件，再次导入同发票号应被拦截
+        // 删除归档文件后，仅有导入记录而无导出记录时允许重新导入归档（且不重复堆积导入记录）
         File.Delete(r1[0].Target);
+        int countBeforeReimport = h3.Count;
         var r2 = Organizer.Organize(new[] { InvoiceParser.Parse(s1dup) }, arc, false, h3, "整理");
-        Eq(true, r2[0].Blocked && !r2[0].Verified && r2[0].Status.Contains("导入过"), "重复导入拦截");
+        Eq(true, !r2[0].Blocked && r2[0].Verified && File.Exists(r2[0].Target), "仅导入未导出时允许重新导入");
+        Eq(countBeforeReimport, h3.Count, "重新导入已有完整记录的发票不重复堆积导入记录");
 
         // 导出记录拦截再次导入
         h3.RecordExport(new[] { b }, "20261126_100000", now);
@@ -1369,14 +1373,28 @@ static class T
                 Eq(true, File.Exists(sumA.Imported[0].Target), "归档目标文件存在");
                 Eq(true, hist2.FindImport(InvoiceParser.Parse(dropA)) != null, "导入写入 InvoiceHistory");
 
-                // 5b. 门禁拦截：重复导入同一张发票（已导入）
+                // 5b. 仅有导入记录（未导出）时允许再次导入；导出目录拖回重新导入后支持回收导出目录的原文件
                 string dropADup = Path.Combine(outsideDir, "drop_a_dup.pdf");
                 File.Copy(f1, dropADup);
                 var sumDup = await importer.ImportFiles(new[] { dropADup });
-                Eq(0, sumDup.Imported.Count, "已导入发票不重复导入");
-                Eq(1, sumDup.Blocked.Count, "已导入发票被门禁拦截");
-                Eq(true, sumDup.Blocked[0].Detail.Contains("导入过"), "门禁拦截列出已导入原因");
-                Eq(0, sumDup.LocalOrganized.Count, "被拦截项不进入回收候选");
+                Eq(1, sumDup.Imported.Count, "仅导入未导出发票允许再次导入");
+                Eq(0, sumDup.Blocked.Count, "仅导入未导出发票不被门禁拦截");
+
+                // 模拟：之前导出未提交，已删除导出记录，从导出目录拖回重新导入 -> 回到发票库并允许回收导出目录原文件
+                File.Delete(sumDup.Imported[0].Target);
+                string expBatchDir = Path.Combine(cfg2.EffectiveExportDir, "20261210_100000");
+                Directory.CreateDirectory(expBatchDir);
+                string inExportPdf = Path.Combine(expBatchDir, "returned_a.pdf");
+                File.Copy(f1, inExportPdf);
+                var sumBack = await importer.ImportFiles(new[] { inExportPdf });
+                Eq(1, sumBack.Imported.Count, "从导出目录拖回重新导入成功");
+                Eq(true, File.Exists(sumBack.Imported[0].Target), "发票已重新回到发票库");
+                var expRecyclable = MainImporter.SelectRecyclableSources(sumBack.LocalOrganized, cfg2.RootDir, cfg2.EffectiveExportDir);
+                Eq(1, expRecyclable.Count, "导出目录中的已重导原文件允许移入回收站");
+                int expRecycled = MainImporter.RecycleVerifiedSources(sumBack.LocalOrganized, cfg2.RootDir, c => true, p => File.Delete(p), cfg2.EffectiveExportDir);
+                Eq(1, expRecycled, "确认后导出目录原文件已移出");
+                Eq(false, File.Exists(inExportPdf), "导出目录原文件已删除");
+                Eq(true, File.Exists(sumBack.Imported[0].Target), "发票库中的新副本完好保留");
 
                 // 5c. DownloadUrl 下载至暂存目录后整理并清理暂存
                 var sumDl = await importer.ImportText("https://mock.example.test/direct-b.pdf");
@@ -1414,13 +1432,15 @@ static class T
                     Eq(0, MainImporter.SelectRecyclableSources(sumFolder.LocalOrganized, root3).Count, "ScanFolder 根目录内导入文件不回收");
                 }
 
-                // 5g. 文件夹中的重复发票同样走门禁（归档副本仍在时也不能报成导入成功）
+                // 5g. 文件夹中的已导出发票同样走门禁（不能绕过拦截）
+                hist2.RecordExport(new[] { InvoiceParser.Parse(f1) }, "20261210_120000", new DateTime(2026, 12, 10, 12, 0, 0));
                 string dupDir = Path.Combine(outsideDir, "dup_folder");
                 Directory.CreateDirectory(dupDir);
                 File.Copy(f1, Path.Combine(dupDir, "again.pdf"));
                 var sumDupFolder = await importer.ImportFiles(new[] { dupDir });
-                Eq(0, sumDupFolder.Imported.Count, "文件夹中的已导入发票不重复导入");
-                Eq(1, sumDupFolder.Blocked.Count, "文件夹中的已导入发票被门禁拦截");
+                Eq(0, sumDupFolder.Imported.Count, "文件夹中的已导出发票不重复导入");
+                Eq(1, sumDupFolder.Blocked.Count, "文件夹中的已导出发票被门禁拦截");
+                Eq(true, sumDupFolder.Blocked[0].Detail.Contains("导出过"), "文件夹门禁拦截列出已导出原因");
                 Eq(0, sumDupFolder.LocalOrganized.Count, "文件夹中被拦截项不进入回收候选");
             }
 
@@ -1437,8 +1457,8 @@ static class T
             {
                 Eq(1, (await imp4.ImportText("https://mock.example.test/page")).Imported.Count, "下载页链接首次导入成功");
                 var again = await imp4.ImportText("https://mock.example.test/page");
-                Eq(0, again.Imported.Count, "下载页链接重复导入不计为成功");
-                Eq(true, again.Blocked.Count == 1 && again.Blocked[0].Detail.Contains("导入过"), "下载页链接重复导入被门禁拦截");
+                Eq(1, again.Imported.Count, "下载页链接仅导入未导出时允许再次导入");
+                Eq(0, again.Blocked.Count, "下载页链接仅导入未导出时不拦截");
                 hist4.RecordExport(new[] { InvoiceParser.Parse(f1) }, "测试导出", new DateTime(2026, 12, 9, 11, 0, 0));
                 var exported = await imp4.ImportText("https://mock.example.test/page");
                 Eq(true, exported.Blocked.Count == 1 && exported.Blocked[0].Detail.Contains("导出过"), "下载页链接已导出时提示导出原因");
@@ -1928,10 +1948,52 @@ static class T
             Eq(1, reloaded.Count, "重新从磁盘加载后仍为 1 条");
             Eq(true, reloaded.FindImport(invNoNum, h1) == null, "重新加载后已删除记录不会恢复");
 
-            // 3. HistoryForm 包含删除按钮与右键删除菜单
+            // 2.5 MainForm.DeleteInvoices：移入回收站并同步清除该发票号的全部导入/导出记录与 OCR 缓存
+            string delTarget = Path.Combine(tmp, "del_a.pdf");
+            string keepTarget = Path.Combine(tmp, "keep_b.pdf");
+            File.Copy(f1, delTarget); File.Copy(f2, keepTarget);
+            var delInv = InvoiceParser.Parse(delTarget);
+            var keepInv = InvoiceParser.Parse(keepTarget);
+            string hDel = Organizer.Hash(delTarget), hKeep = Organizer.Hash(keepTarget);
+            var histDel = new InvoiceHistory(Path.Combine(tmp, "hist_del.tsv"));
+            histDel.RecordImport(delInv, "导入", hDel);
+            histDel.RecordExport(new[] { delInv }, "导出批次1");
+            histDel.RecordImport(keepInv, "导入", hKeep);
+            var ocrDel = new OcrCache(Path.Combine(tmp, "ocr_del.tsv"));
+            ocrDel.Put(hDel, delInv);
+            ocrDel.Put(hKeep, keepInv);
+
+            // 删除失败时不清理系统记录
+            int removedFail; List<string> failList;
+            var resFail = MainForm.DeleteInvoices(new[] { delInv }, histDel, ocrDel, p => { throw new IOException("文件被占用"); }, out removedFail, out failList);
+            Eq(0, resFail.Count, "删除文件失败时返回 0");
+            Eq(1, failList.Count, "记录失败原因");
+            Eq(3, histDel.Count, "文件删除失败时不清除历史记录");
+            Eq(2, ocrDel.Count, "文件删除失败时不清除 OCR 缓存");
+
+            // 正常删除：文件移出 + 该发票号的导入与导出记录全部清除 + OCR 缓存清除 + 另一张发票不受影响
+            int removedOk; List<string> okFails;
+            var resOk = MainForm.DeleteInvoices(new[] { delInv }, histDel, ocrDel, p => File.Delete(p), out removedOk, out okFails);
+            Eq(1, resOk.Count, "成功删除 1 张发票");
+            Eq(0, okFails.Count, "无失败项");
+            Eq(false, File.Exists(delTarget), "被删发票文件已移除");
+            Eq(true, File.Exists(keepTarget), "其他发票文件不受影响");
+            Eq(2, removedOk, "同步清除该发票号的 2 条系统记录（导入+导出）");
+            Eq(1, histDel.Count, "历史仅保留未删发票的 1 条记录");
+            Eq(true, histDel.FindImport(delInv, hDel) == null && histDel.FindExport(delInv, hDel) == null, "被删发票的导入与导出记录均已清空");
+            Eq(true, histDel.FindImport(keepInv, hKeep) != null, "未删发票的记录完好保留");
+            Eq(true, ocrDel.TryGet(hDel) == null && ocrDel.TryGet(hKeep) != null, "仅清除被删发票的 OCR 缓存");
+
+            // 3. HistoryForm 包含删除按钮与右键删除菜单；MainForm 包含「删除所选发票…」右键菜单
             var prevCtx = System.Threading.SynchronizationContext.Current;
             try
             {
+                using (var mf = new MainForm(new Settings(), histDel))
+                {
+                    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                    var lvM = (ListView)typeof(MainForm).GetField("lv", flags).GetValue(mf);
+                    Eq(true, lvM.ContextMenuStrip.Items.Cast<ToolStripItem>().Any(i => i.Text == "删除所选发票…"), "MainForm 列表右键菜单包含「删除所选发票…」");
+                }
                 using (var hf = new HistoryForm(reloaded))
                 {
                     var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
@@ -1942,6 +2004,299 @@ static class T
                 }
             }
             finally { System.Threading.SynchronizationContext.SetSynchronizationContext(prevCtx); }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    static void CategoryTagTests()
+    {
+        // 1. 类目标签提取与去重规则
+        var t1 = InvoiceParser.ExtractCategoryTags("*生产生活服务**餐饮服务*餐费");
+        Eq("生产生活服务|餐饮服务", string.Join("|", t1), "双星号相邻类目提取且排除末尾明细");
+
+        var t2 = InvoiceParser.ExtractCategoryTags("*生产生活服务*餐饮服务；*生产生活服务*配送相关费用");
+        Eq("生产生活服务", string.Join("|", t2), "多行重复类目标签去重");
+
+        var t3 = InvoiceParser.ExtractCategoryTags("*运输服务*客运；*餐饮服务*餐费；*运输服务*快车");
+        Eq("运输服务|餐饮服务", string.Join("|", t3), "多行不同类目按顺序去重");
+
+        var t4 = InvoiceParser.ExtractCategoryTags("＊现代服务＊技术服务");
+        Eq("现代服务", string.Join("|", t4), "兼容全角星号");
+
+        Eq(0, InvoiceParser.ExtractCategoryTags("餐费无星号").Count, "无星号包围的明细不提取为标签");
+        Eq(0, InvoiceParser.ExtractCategoryTags("").Count, "空项目返回空标签");
+
+        var sample = new Invoice { Ok = true, Item = "*生产生活服务**餐饮服务*餐费" };
+        Eq("生产生活服务、餐饮服务", sample.CategoryDisplay, "Invoice.CategoryDisplay 格式化展示");
+        Eq(true, sample.Summary().Contains("类目标签：生产生活服务、餐饮服务"), "Invoice.Summary 包含类目标签");
+
+        // 1.5 行首 * 漏识补全建议 & 导入前税号/抬头拒收校验
+        string sugTag;
+        Eq("*生产生活服务*餐饮服务", InvoiceParser.SuggestMissingLeadingStarItem("生产生活服务*餐饮服务", out sugTag), "漏识行首 * 给出补全建议");
+        Eq("生产生活服务", sugTag, "漏识行首 * 推断类目标签");
+        Eq(null, InvoiceParser.SuggestMissingLeadingStarItem("*生产生活服务*餐饮服务", out sugTag), "已有合法标签不重复建议");
+        Eq(null, InvoiceParser.SuggestMissingLeadingStarItem("普通餐费无星号", out sugTag), "无星号明细不误建议");
+
+        var known = new List<KeyValuePair<string, string>> { new KeyValuePair<string, string>("示例科技有限公司", "91110000MA00000001") };
+        var invShortTax = new Invoice { Ok = true, BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA0000001", Amount = 50m };
+        Eq(true, InvoiceParser.ValidateForImport(invShortTax, known).Contains("不足 18 位"), "税号不足 18 位拒收");
+
+        var invWrongName = new Invoice { Ok = true, BuyerName = "示例科技有限公可", BuyerTaxId = "91110000MA00000001", Amount = 50m };
+        Eq(true, InvoiceParser.ValidateForImport(invWrongName, known).Contains("标准抬头应为"), "同税号抬头写错拒收");
+
+        var invNearName = new Invoice { Ok = true, BuyerName = "示例科技有限公可", BuyerTaxId = "", Amount = 50m };
+        Eq(true, InvoiceParser.ValidateForImport(invNearName, known).Contains("疑似写错"), "无税号但抬头与已知公司形近错字拒收");
+
+        var invGood = new Invoice { Ok = true, BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001", Amount = 50m };
+        Eq("", InvoiceParser.ValidateForImport(invGood, known), "正确 18 位税号与抬头校验通过");
+
+        // MainImporter 端到端拒收：17 位税号 PDF 不入库、进入 Blocked
+        string tmpVal = Path.Combine(Path.GetTempPath(), "pm_val_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpVal);
+        try
+        {
+            var badSample = new SampleInvoice
+            {
+                Number = "26110000000000000066",
+                BuyerName = "示例科技有限公可",
+                BuyerTaxId = "91110000MA0000001", // 故意 17 位
+                SellerName = "示例餐饮有限公司",
+                SellerTaxId = "91110000MA00000099",
+                Item = "*生产生活服务*餐费",
+                Date = new DateTime(2026, 12, 10),
+                Amount = 66.00m
+            };
+            string badPdf = badSample.Save(Path.Combine(tmpVal, "bad_tax.pdf"));
+            var cfgVal = new Settings { RootDir = Path.Combine(tmpVal, "root") };
+            cfgVal.EnsureSubDirs();
+            cfgVal.AddCompany("示例科技有限公司", "91110000MA00000001");
+            var histVal = new InvoiceHistory(Path.Combine(tmpVal, "h.tsv"));
+            using (var impVal = new MainImporter(cfgVal, histVal))
+            {
+                var sumBad = impVal.ImportFiles(new[] { badPdf }).GetAwaiter().GetResult();
+                Eq(0, sumBad.Imported.Count, "税号不足 18 位发票不入库");
+                Eq(1, sumBad.Blocked.Count, "税号不足 18 位发票被拒收拦截");
+                Eq(true, sumBad.Blocked[0].Detail.Contains("不足 18 位"), "拒收原因明确提示税号不足 18 位");
+            }
+            // ApplyOcrCategoryFixes 确认补全后写回 OcrCache
+            string imgFix = Path.Combine(tmpVal, "fix.png");
+            File.WriteAllBytes(imgFix, new byte[] { 1, 2, 3, 4 });
+            var invFix = new Invoice { Ok = true, Path = imgFix, FileName = "fix.png", Item = "生产生活服务*餐饮服务", Amount = 22.10m };
+            var ocrFix = new OcrCache(Path.Combine(tmpVal, "ocr_fix.tsv"));
+            Eq(1, MainForm.ApplyOcrCategoryFixes(new[] { invFix }, ocrFix), "确认补全返回修正 1 张");
+            Eq("*生产生活服务*餐饮服务", invFix.Item, "项目名已补全行首 *");
+            Eq("生产生活服务", invFix.CategoryDisplay, "补全后类目标签可正常提取");
+            Eq("*生产生活服务*餐饮服务", new OcrCache(Path.Combine(tmpVal, "ocr_fix.tsv")).TryGet(Organizer.Hash(imgFix)).Item, "补全结果已持久化到 OcrCache");
+        }
+        finally { try { Directory.Delete(tmpVal, true); } catch { } }
+
+        // 2. 多标签 OR 筛选 + 与公司筛选 AND 组合
+        var invA1 = new Invoice { Ok = true, Number = "1001", BuyerName = "甲公司", BuyerTaxId = "TAX_A", Item = "*生产生活服务**餐饮服务*餐费", Amount = 50m, Path = "a1.pdf", FileName = "a1.pdf" };
+        var invA2 = new Invoice { Ok = true, Number = "1002", BuyerName = "甲公司", BuyerTaxId = "TAX_A", Item = "*运输服务*客运服务", Amount = 30m, Path = "a2.pdf", FileName = "a2.pdf" };
+        var invB1 = new Invoice { Ok = true, Number = "1003", BuyerName = "乙公司", BuyerTaxId = "TAX_B", Item = "*餐饮服务*团餐", Amount = 80m, Path = "b1.pdf", FileName = "b1.pdf" };
+
+        var orSet = new HashSet<string>(new[] { "餐饮服务", "运输服务" }, StringComparer.OrdinalIgnoreCase);
+        Eq(true, MainForm.MatchesCategoryFilter(invA1, orSet), "多标签 OR 命中餐饮服务");
+        Eq(true, MainForm.MatchesCategoryFilter(invA2, orSet), "多标签 OR 命中运输服务");
+        Eq(false, MainForm.MatchesCategoryFilter(invA2, new HashSet<string>(new[] { "餐饮服务" }, StringComparer.OrdinalIgnoreCase)), "未命中已选标签返回 false");
+        Eq(true, MainForm.MatchesCategoryFilter(invA2, new HashSet<string>(StringComparer.OrdinalIgnoreCase)), "未选标签时全部通过");
+
+        // 3. 主窗口列与 公司(AND) + 多标签(OR) 联动筛选
+        var prevCtx = System.Threading.SynchronizationContext.Current;
+        string tmp = Path.Combine(Path.GetTempPath(), "pm_cat_ui_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfg = new Settings();
+            cfg.AddCompany("甲公司", "TAX_A");
+            cfg.AddCompany("乙公司", "TAX_B");
+            var hist = new InvoiceHistory(Path.Combine(tmp, "h.tsv"));
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            using (var form = new MainForm(cfg, hist))
+            {
+                var lv = (ListView)typeof(MainForm).GetField("lv", flags).GetValue(form);
+                Eq(true, lv.Columns.Cast<ColumnHeader>().Any(c => c.Name == "category" && c.Text == "类目标签"), "主窗口表格包含「类目标签」列");
+
+                var allList = (List<Invoice>)typeof(MainForm).GetField("all", flags).GetValue(form);
+                var shownList = (List<Invoice>)typeof(MainForm).GetField("shown", flags).GetValue(form);
+                var cmb = (ComboBox)typeof(MainForm).GetField("cmbCompany", flags).GetValue(form);
+                var selCats = (HashSet<string>)typeof(MainForm).GetField("selectedCategories", flags).GetValue(form);
+                var refreshCats = typeof(MainForm).GetMethod("RefreshAvailableCategories", flags);
+                var refilter = typeof(MainForm).GetMethod("Refilter", flags);
+
+                allList.AddRange(new[] { invA1, invA2, invB1 });
+                refreshCats.Invoke(form, null);
+                refilter.Invoke(form, null);
+                Eq(3, shownList.Count, "未筛选时显示全部 3 张发票");
+
+                // 仅选标签：餐饮服务 -> invA1, invB1
+                selCats.Add("餐饮服务");
+                refilter.Invoke(form, null);
+                Eq(2, shownList.Count, "仅按「餐饮服务」筛选显示 2 张");
+
+                // 标签多选（OR）：餐饮服务 OR 运输服务 -> 3 张
+                selCats.Add("运输服务");
+                refilter.Invoke(form, null);
+                Eq(3, shownList.Count, "多选「餐饮服务 OR 运输服务」显示 3 张");
+
+                // 公司(甲公司) AND 标签(餐饮服务 OR 运输服务) -> invA1, invA2（排除乙公司）
+                cmb.SelectedIndex = 1;
+                refilter.Invoke(form, null);
+                Eq(2, shownList.Count, "甲公司 AND (餐饮服务 OR 运输服务) 显示 2 张");
+                Eq(true, shownList.All(i => i.BuyerName == "甲公司"), "筛选结果全部属于甲公司");
+
+                // 公司(甲公司) AND 标签(餐饮服务) -> 仅 invA1
+                selCats.Remove("运输服务");
+                refilter.Invoke(form, null);
+                Eq(1, shownList.Count, "甲公司 AND 餐饮服务 仅显示 1 张");
+                Eq("1001", shownList[0].Number, "精确命中甲公司餐饮发票");
+            }
+        }
+        finally
+        {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(prevCtx);
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    static async System.Threading.Tasks.Task ImageOcrAndCacheTests(string f1)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "pm_img_ocr_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. 纯逻辑坐标解析 + OCR 常见噪声容错（Y 代替 ¥）+ 国税查验二维码交叉校验
+            var mockPage = new OcrPage { Width = 1000, Height = 650 };
+            mockPage.Words.Add(new OcrWordBox { Text = "电子发票（普通发票）", Left = 350, Top = 30, Width = 300, Height = 28 });
+            mockPage.Words.Add(new OcrWordBox { Text = "发票号码：", Left = 680, Top = 40, Width = 90, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "26110000000000000077", Left = 775, Top = 40, Width = 190, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "开票日期：2026年12月01日", Left = 680, Top = 68, Width = 220, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "名称：示例科技有限公司", Left = 60, Top = 140, Width = 240, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "名称：示例餐饮有限公司", Left = 560, Top = 140, Width = 240, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "统一社会信用代码：91110000MA00000001", Left = 60, Top = 172, Width = 360, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "项目名称", Left = 60, Top = 230, Width = 90, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "单位", Left = 420, Top = 230, Width = 50, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "*生产生活服务**餐饮服务*餐费", Left = 60, Top = 265, Width = 280, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "合计", Left = 60, Top = 410, Width = 50, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "价税合计（大写）", Left = 60, Top = 450, Width = 160, Height = 18 });
+            mockPage.Words.Add(new OcrWordBox { Text = "（小写）Y 128.50", Left = 680, Top = 450, Width = 180, Height = 18 });
+
+            var inv = new Invoice();
+            ImageInvoiceParser.FillFromOcr(inv, mockPage);
+            Eq(true, inv.Ok, "OCR 坐标解析成功");
+            Eq(128.50m, inv.Amount, "OCR 容错识别 Y 128.50 为 128.50");
+            Eq("示例科技有限公司", inv.BuyerName, "OCR 左半页识别购买方抬头");
+            Eq("示例餐饮有限公司", inv.SellerName, "OCR 右半页识别销售方抬头");
+            Eq("91110000MA00000001", inv.BuyerTaxId, "OCR 识别购买方税号");
+            Eq("26110000000000000077", inv.Number, "OCR 识别发票号码");
+            Eq(new DateTime(2026, 12, 1), inv.Date.Value, "OCR 识别开票日期");
+            Eq("生产生活服务、餐饮服务", inv.CategoryDisplay, "OCR 识别并去重类目标签");
+
+            // 国税查验二维码覆盖发票号与开票日期
+            var invQr = new Invoice();
+            ImageInvoiceParser.FillFromOcr(invQr, mockPage, new[] { "01,10,011002600111,26110000000000000088,121.23,20261205,123456,ABCD" });
+            Eq("26110000000000000088", invQr.Number, "国税查验二维码优先提供发票号");
+            Eq(new DateTime(2026, 12, 5), invQr.Date.Value, "国税查验二维码优先提供开票日期");
+
+            // 2. OcrCache 缓存读写、宽限期保留与孤儿自动清理
+            string cachePath = Path.Combine(tmp, "PiaoMate.ocr.tsv");
+            var t0 = new DateTime(2026, 11, 1);
+            var tMid = new DateTime(2026, 11, 25);
+            var tNow = new DateTime(2026, 12, 10);
+            var cache = new OcrCache(cachePath, t0);
+            cache.Put("HASH_ALIVE", inv, t0);
+            cache.Put("HASH_OLD_ORPHAN", inv, t0);        // 39 天前，超过 30 天宽限期
+            cache.Put("HASH_RECENT_ORPHAN", inv, tMid);   // 15 天前，在 30 天宽限期内
+            Eq(3, cache.Count, "OcrCache 写入 3 条");
+            int pruned = cache.PruneOrphans(new[] { "HASH_ALIVE" }, tNow, graceDays: 30);
+            Eq(1, pruned, "PruneOrphans 清理 1 条超期孤儿缓存");
+            Eq(2, cache.Count, "PruneOrphans 保留存活项与宽限期内孤儿项");
+
+            var cacheReloaded = new OcrCache(cachePath, tNow);
+            Eq(2, cacheReloaded.Count, "OcrCache 清理结果已持久化");
+            Eq(true, cacheReloaded.TryGet("HASH_ALIVE", tNow) != null, "存活项保留");
+            Eq(true, cacheReloaded.TryGet("HASH_RECENT_ORPHAN", tNow) != null, "宽限期内孤儿保留");
+            Eq(true, cacheReloaded.TryGet("HASH_OLD_ORPHAN", tNow) == null, "超期孤儿已删除");
+
+            // 3. 图片发票全链路：InputRouter -> Organizer（保留 .png）-> Exporter（保留 .png）-> 同号优先保留 PDF
+            string pngPath = Path.Combine(tmp, "sample_invoice.png");
+            using (var bmp = new System.Drawing.Bitmap(400, 260))
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                g.Clear(System.Drawing.Color.White);
+                bmp.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            var prevEngine = ImageInvoiceParser.CustomOcrEngine;
+            ImageInvoiceParser.CustomOcrEngine = _ => mockPage;
+            try
+            {
+                var hist = new InvoiceHistory(Path.Combine(tmp, "img_hist.tsv"));
+                using (var router = new InputRouter(hist))
+                {
+                    var routed = await router.RouteFiles(new[] { pngPath });
+                    Eq(1, routed.Count, "InputRouter 识别无网址二维码的图片发票");
+                    Eq(RouteKind.OrganizePdf, routed[0].Kind, "图片发票路由为 OrganizePdf");
+                    Eq(128.50m, routed[0].Invoice.Amount, "路由阶段解析出图片发票金额");
+                }
+                string arcDir = Path.Combine(tmp, "arc");
+                var parsedImg = ImageInvoiceParser.ParseImage(pngPath, cacheReloaded);
+                var orgRes = Organizer.Organize(new[] { parsedImg }, arcDir, false, hist, "整理");
+                Eq(true, orgRes[0].Verified && orgRes[0].Target.EndsWith(".png", StringComparison.OrdinalIgnoreCase), "Organizer 归档图片发票保留 .png 扩展名");
+
+                // 导出保留 .png 扩展名
+                string expDir = Path.Combine(tmp, "exp");
+                var archivedInv = ImageInvoiceParser.ParseImage(orgRes[0].Target, cacheReloaded);
+                string dest = Exporter.Export(new[] { archivedInv }, expDir, tNow);
+                Eq(true, archivedInv.Path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && File.Exists(archivedInv.Path), "Exporter 导出图片发票保留 .png 扩展名");
+                Eq(true, File.ReadAllText(Path.Combine(dest, "清单.txt")).Contains("128.50"), "导出清单包含图片发票金额");
+
+                // 同发票号 PDF + PNG 列表去重时优先保留 PDF
+                var pdfSame = new Invoice { Ok = true, Number = "26110000000000000077", Path = f1, FileName = Path.GetFileName(f1), Amount = 128.50m };
+                int hidden;
+                var dedup = MainForm.DeduplicateInvoices(new[] { archivedInv, pdfSame }, out hidden);
+                Eq(1, dedup.Count, "同号 PDF + PNG 去重为 1 条");
+                Eq(true, dedup[0].Path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase), "同号 PDF + PNG 优先保留 PDF");
+            }
+            finally { ImageInvoiceParser.CustomOcrEngine = prevEngine; }
+
+            // 4. 若本机安装有 Windows 中文 OCR，实测真实识别一张虚构发票 PNG
+            if (ImageInvoiceParser.IsWindowsOcrAvailable())
+            {
+                string realPng = Path.Combine(tmp, "real_ocr_test.png");
+                using (var bmp = new System.Drawing.Bitmap(1200, 760))
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                using (var fTitle = new System.Drawing.Font("Microsoft YaHei", 22f, System.Drawing.FontStyle.Bold))
+                using (var fBody = new System.Drawing.Font("Microsoft YaHei", 15f))
+                {
+                    g.Clear(System.Drawing.Color.White);
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.DrawString("电子发票（普通发票）", fTitle, System.Drawing.Brushes.Black, 420, 30);
+                    g.DrawString("发票号码：26110000000000000099", fBody, System.Drawing.Brushes.Black, 760, 40);
+                    g.DrawString("开票日期：2026年12月08日", fBody, System.Drawing.Brushes.Black, 760, 75);
+                    g.DrawString("名称：示例科技有限公司", fBody, System.Drawing.Brushes.Black, 60, 160);
+                    g.DrawString("名称：示例餐饮有限公司", fBody, System.Drawing.Brushes.Black, 640, 160);
+                    g.DrawString("统一社会信用代码：91110000MA00000001", fBody, System.Drawing.Brushes.Black, 60, 200);
+                    g.DrawString("项目名称", fBody, System.Drawing.Brushes.Black, 60, 270);
+                    g.DrawString("单位", fBody, System.Drawing.Brushes.Black, 500, 270);
+                    g.DrawString("*生产生活服务*餐饮服务", fBody, System.Drawing.Brushes.Black, 60, 315);
+                    g.DrawString("合计", fBody, System.Drawing.Brushes.Black, 60, 470);
+                    g.DrawString("价税合计（大写）壹佰元整", fBody, System.Drawing.Brushes.Black, 60, 520);
+                    g.DrawString("（小写）¥100.00", fBody, System.Drawing.Brushes.Black, 760, 520);
+                    g.DrawString("测试样例 · 虚构数据 · 非真实发票", fBody, System.Drawing.Brushes.Gray, 60, 620);
+                    bmp.Save(realPng, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var realInv = ImageInvoiceParser.ParseImage(realPng, new OcrCache(Path.Combine(tmp, "real_ocr.tsv")));
+                sw.Stop();
+                Console.WriteLine("Windows 离线 OCR 实测耗时：" + sw.ElapsedMilliseconds + " ms（识别结果：Ok=" + realInv.Ok + ", Amount=" + realInv.Amount + ", Number=" + realInv.Number + ", Buyer=" + realInv.BuyerName + "）");
+                Eq(true, realInv.Ok, "真实 Windows OCR 识别成功");
+                Eq(100.00m, realInv.Amount, "真实 Windows OCR 识别金额 100.00");
+                Eq("26110000000000000099", realInv.Number, "真实 Windows OCR 识别发票号码");
+                Eq("示例科技有限公司", realInv.BuyerName, "真实 Windows OCR 识别购买方抬头");
+            }
         }
         finally
         {

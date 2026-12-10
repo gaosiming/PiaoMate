@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -209,6 +210,8 @@ namespace PiaoMate
             var client = new HttpClient(handler) { Timeout = timeout };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("PiaoMate/" + (cur ?? CurrentVersion).ToString(3));
             client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+            client.DefaultRequestHeaders.Pragma.ParseAdd("no-cache");
             return client;
         }
 
