@@ -105,9 +105,11 @@ namespace PiaoMate
         }
 
         /// <summary>
-        /// 导入前合规校验：
+        /// 导入前合规校验（双向严格匹配）：
         /// 1. 购买方税号非空但不足 18 位 -> 拒收；
-        /// 2. 购买方抬头与已配置公司的标准抬头不一致（同税号不同名，或编辑距离 1~2 的形近错字）-> 拒收。
+        /// 2. 税号匹配已知公司但抬头不一致 -> 拒收；
+        /// 3. 抬头匹配已知公司但税号不一致（或缺失）-> 拒收；
+        /// 4. 抬头与已知公司高度相似（编辑距离 1~2 字，疑似错别字）-> 拒收。
         /// 通过返回空字符串；不通过返回明确拒收原因。
         /// </summary>
         public static string ValidateForImport(Invoice inv, IList<KeyValuePair<string, string>> knownCompanies)
@@ -118,9 +120,9 @@ namespace PiaoMate
             if (tax.Length > 0 && tax.Length < 18)
                 return "拒收：购买方税号不足 18 位（当前 " + tax.Length + " 位：" + tax + "），请核对是否为错开发票";
 
-            if (knownCompanies != null && knownCompanies.Count > 0 && name.Length > 0)
+            if (knownCompanies != null && knownCompanies.Count > 0)
             {
-                // 1. 税号完全命中某已知公司，但抬头文字不一致（如形近错字「究」->「宄」）
+                // 1. 税号匹配某已知公司，但抬头不一致
                 if (tax.Length > 0)
                 {
                     foreach (var c in knownCompanies)
@@ -128,15 +130,24 @@ namespace PiaoMate
                         if (c.Value.Length > 0 && string.Equals(c.Value, tax, StringComparison.OrdinalIgnoreCase))
                         {
                             if (!string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase))
-                                return "拒收：购买方抬头有误（识别为「" + name + "」，标准抬头应为「" + c.Key + "」）";
+                                return "拒收：购买方抬头与税号不匹配（识别抬头为「" + name + "」，该税号标准抬头应为「" + c.Key + "」）";
                             return "";
                         }
                     }
                 }
-                // 2. 抬头未完全匹配任何已知公司，但与某已知公司高度相似（编辑距离 1~2 字，疑似错别字/漏字）
-                bool exact = knownCompanies.Any(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase));
-                if (!exact)
+                // 2. 抬头匹配某已知公司，但税号不一致或缺失
+                if (name.Length > 0)
                 {
+                    foreach (var c in knownCompanies)
+                    {
+                        if (string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (c.Value.Length > 0 && !string.Equals(c.Value, tax, StringComparison.OrdinalIgnoreCase))
+                                return "拒收：购买方税号与抬头不匹配（识别税号为「" + (tax.Length > 0 ? tax : "空") + "」，「" + c.Key + "」的标准税号应为「" + c.Value + "」）";
+                            return "";
+                        }
+                    }
+                    // 3. 抬头未完全匹配任何已知公司，但与某已知公司高度相似（编辑距离 1~2 字，疑似错别字/漏字）
                     foreach (var c in knownCompanies)
                     {
                         if (c.Key.Length < 4 || name.Length < 4) continue;

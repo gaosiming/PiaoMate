@@ -2045,7 +2045,13 @@ static class T
         Eq(true, InvoiceParser.ValidateForImport(invShortTax, known).Contains("不足 18 位"), "税号不足 18 位拒收");
 
         var invWrongName = new Invoice { Ok = true, BuyerName = "示例科技有限公可", BuyerTaxId = "91110000MA00000001", Amount = 50m };
-        Eq(true, InvoiceParser.ValidateForImport(invWrongName, known).Contains("标准抬头应为"), "同税号抬头写错拒收");
+        Eq(true, InvoiceParser.ValidateForImport(invWrongName, known).Contains("抬头与税号不匹配"), "同税号抬头写错拒收");
+
+        var invWrongTax = new Invoice { Ok = true, BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000099", Amount = 50m };
+        Eq(true, InvoiceParser.ValidateForImport(invWrongTax, known).Contains("税号与抬头不匹配"), "同抬头但税号不匹配拒收");
+
+        var invMissingTax = new Invoice { Ok = true, BuyerName = "示例科技有限公司", BuyerTaxId = "", Amount = 50m };
+        Eq(true, InvoiceParser.ValidateForImport(invMissingTax, known).Contains("税号与抬头不匹配"), "同抬头但缺失税号拒收");
 
         var invNearName = new Invoice { Ok = true, BuyerName = "示例科技有限公可", BuyerTaxId = "", Amount = 50m };
         Eq(true, InvoiceParser.ValidateForImport(invNearName, known).Contains("疑似写错"), "无税号但抬头与已知公司形近错字拒收");
@@ -2090,6 +2096,45 @@ static class T
             Eq("*生产生活服务*餐饮服务", invFix.Item, "项目名已补全行首 *");
             Eq("生产生活服务", invFix.CategoryDisplay, "补全后类目标签可正常提取");
             Eq("*生产生活服务*餐饮服务", new OcrCache(Path.Combine(tmpVal, "ocr_fix.tsv")).TryGet(Organizer.Hash(imgFix)).Item, "补全结果已持久化到 OcrCache");
+
+            // 图片 OCR 抬头与税号不匹配时一律拒收；抬头税号均匹配且仅漏识行首 * 时，经确认补全并归档
+            string ocrImgPath = Path.Combine(tmpVal, "ocr_typo.png");
+            using (var bmp = new System.Drawing.Bitmap(200, 120))
+            using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.White); bmp.Save(ocrImgPath, System.Drawing.Imaging.ImageFormat.Png); }
+            var typoPage = new OcrPage { Width = 1000, Height = 600 };
+            typoPage.Words.Add(new OcrWordBox { Text = "发票号码：26110000000000000055", Left = 650, Top = 40, Width = 300, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "名称：示例科技有限公可", Left = 60, Top = 140, Width = 240, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "统一社会信用代码：91110000MA00000001", Left = 60, Top = 172, Width = 360, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "项目名称", Left = 60, Top = 230, Width = 90, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "单位", Left = 420, Top = 230, Width = 50, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "生产生活服务*餐饮服务", Left = 60, Top = 265, Width = 240, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "合计", Left = 60, Top = 400, Width = 50, Height = 18 });
+            typoPage.Words.Add(new OcrWordBox { Text = "（小写）¥22.10", Left = 680, Top = 450, Width = 180, Height = 18 });
+            var prevOcr = ImageInvoiceParser.CustomOcrEngine;
+            ImageInvoiceParser.CustomOcrEngine = _ => typoPage;
+            try
+            {
+                var ocrStore = new OcrCache(Path.Combine(tmpVal, "ocr_typo.tsv"));
+                using (var impReject = new MainImporter(cfgVal, histVal) { ConfirmOcrFix = (i, n, it) => true, OcrCacheStore = ocrStore })
+                {
+                    var sRej = impReject.ImportFiles(new[] { ocrImgPath }).GetAwaiter().GetResult();
+                    Eq(0, sRej.Imported.Count, "图片抬头与税号不匹配时不入库");
+                    Eq(1, sRej.Blocked.Count, "图片抬头与税号不匹配时严格拒收");
+                }
+                // 抬头与税号均正确，仅漏识行首 * -> 确认后补全类目标签并归档（使用新图片文件避免命中上条错票的默认 OCR 缓存）
+                string ocrGoodPath = Path.Combine(tmpVal, "ocr_good.png");
+                using (var bmp = new System.Drawing.Bitmap(204, 120))
+                using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.White); bmp.Save(ocrGoodPath, System.Drawing.Imaging.ImageFormat.Png); }
+                typoPage.Words[1] = new OcrWordBox { Text = "名称：示例科技有限公司", Left = 60, Top = 140, Width = 240, Height = 18 };
+                using (var impAccept = new MainImporter(cfgVal, histVal) { ConfirmOcrFix = (i, n, it) => n == null && it == "*生产生活服务*餐饮服务", OcrCacheStore = ocrStore })
+                {
+                    var sAcc = impAccept.ImportFiles(new[] { ocrGoodPath }).GetAwaiter().GetResult();
+                    Eq(1, sAcc.Imported.Count, "抬头税号正确且确认补全类目标签后导入成功");
+                    Eq(0, sAcc.Blocked.Count, "校验通过不被拒收");
+                    Eq("生产生活服务", sAcc.Imported[0].Invoice.CategoryDisplay, "归档前已补全类目标签");
+                }
+            }
+            finally { ImageInvoiceParser.CustomOcrEngine = prevOcr; }
         }
         finally { try { Directory.Delete(tmpVal, true); } catch { } }
 

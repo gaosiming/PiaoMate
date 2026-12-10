@@ -110,6 +110,13 @@ namespace PiaoMate
         readonly InvoiceHistory history;
         readonly InputRouter router;
         readonly Downloader downloader;
+        /// <summary>
+        /// 图片 OCR 优化确认回调（可选）：当图片发票的 18 位税号匹配标准公司但 OCR 抬头差 1~2 字、
+        /// 或项目名疑似漏识行首 '*' 时触发；返回 true 表示用户同意按建议修正并更新 OCR 缓存。
+        /// </summary>
+        public Func<Invoice, string, string, bool> ConfirmOcrFix;
+        /// <summary>写入 OCR 修正结果时使用的缓存（默认 OcrCache.Default，测试可替换）。</summary>
+        internal OcrCache OcrCacheStore = null;
 
         public MainImporter(Settings cfg,
                             InvoiceHistory history = null,
@@ -246,6 +253,7 @@ namespace PiaoMate
                 summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = inv, Detail = reject });
                 return;
             }
+            TryApplyOcrFix(inv);
             localInvoices.Add(inv);
         }
 
@@ -292,6 +300,7 @@ namespace PiaoMate
                             summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = dlInv, Detail = reject });
                             continue;
                         }
+                        TryApplyOcrFix(dlInv);
                         invs.Add(dlInv);
                     }
                     var orgRes = Organizer.Organize(invs, archiveDir, includeUnknown: true, history: history, historyNote: "下载");
@@ -327,6 +336,23 @@ namespace PiaoMate
             finally
             {
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        void TryApplyOcrFix(Invoice inv)
+        {
+            if (inv == null || !inv.Ok || ConfirmOcrFix == null) return;
+            if (!ImageInvoiceParser.IsImagePath(inv.Path) && !ImageInvoiceParser.IsImagePath(inv.FileName)) return;
+            string sugTag;
+            string sugItem = InvoiceParser.SuggestMissingLeadingStarItem(inv.Item, out sugTag);
+            if (sugItem == null) return;
+            if (!ConfirmOcrFix(inv, null, sugItem)) return;
+            inv.Item = sugItem;
+            var cache = OcrCacheStore ?? OcrCache.Default;
+            if (cache != null && !string.IsNullOrEmpty(inv.Path) && File.Exists(inv.Path))
+            {
+                try { cache.Put(Organizer.Hash(inv.Path), inv); }
+                catch { }
             }
         }
 

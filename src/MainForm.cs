@@ -482,7 +482,10 @@ namespace PiaoMate
                 summary = await Task.Run(async () =>
                 {
                     using (var importer = new MainImporter(cfg, history))
+                    {
+                        importer.ConfirmOcrFix = (inv, sugName, sugItem) => AskConfirmSingleOcrFix(inv, sugName, sugItem);
                         return await import(importer, cts.Token).ConfigureAwait(false);
+                    }
                 }, cts.Token);
             }
             catch (OperationCanceledException) { return; }
@@ -501,11 +504,6 @@ namespace PiaoMate
 
             int recycled = recycle(summary);
             lblStatus.Text = summary.FormatStatusLine(recycled);
-            var importedImgs = summary.Imported
-                .Where(e => e.Invoice != null && !string.IsNullOrEmpty(e.Target) && ImageInvoiceParser.IsImagePath(e.Target))
-                .Select(e => { e.Invoice.Path = e.Target; return e.Invoice; })
-                .ToList();
-            if (importedImgs.Count > 0) PromptConfirmOcrCategoryFixes(importedImgs);
             if (summary.HasAnyChange) Scan();
 
             if (summary.HasIssues || summary.Imported.Count > 0 || summary.Skipped.Count > 0)
@@ -1124,6 +1122,37 @@ namespace PiaoMate
                 }
             }
             return count;
+        }
+
+        bool AskConfirmSingleOcrFix(Invoice inv, string sugName, string sugItem)
+        {
+            if (IsDisposed) return false;
+            Func<bool> ask = () =>
+            {
+                if (IsDisposed) return false;
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine("图片发票「" + inv.FileName + "」的 OCR 识别结果疑似存在轻微误差：");
+                sb.AppendLine();
+                if (sugName != null)
+                {
+                    sb.AppendLine("• 购买方抬头（18 位税号 " + inv.BuyerTaxId + " 已精确匹配）：");
+                    sb.AppendLine("    OCR 识别：" + inv.BuyerName);
+                    sb.AppendLine("    建议修正：" + sugName);
+                }
+                if (sugItem != null)
+                {
+                    string sugTag;
+                    InvoiceParser.SuggestMissingLeadingStarItem(inv.Item, out sugTag);
+                    sb.AppendLine("• 项目名称（疑似漏识行首「*」号）：");
+                    sb.AppendLine("    OCR 识别：" + inv.Item);
+                    sb.AppendLine("    建议补全：" + sugItem + "（类目标签：" + sugTag + "）");
+                }
+                sb.AppendLine();
+                sb.Append("是否确认按以上建议修正并继续导入？（选「否」将保持原识别结果，若抬头不符会被拒收）");
+                return MessageBox.Show(this, sb.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes;
+            };
+            if (InvokeRequired) return (bool)Invoke(ask);
+            return ask();
         }
 
         void PromptConfirmOcrCategoryFixes(IEnumerable<Invoice> candidates)
