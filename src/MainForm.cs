@@ -184,29 +184,31 @@ namespace PiaoMate
             g1.Controls.Add(t1);
             root.Controls.Add(g1, 0, 0);
 
-            // 筛选
+            // 筛选：第一行按公司抬头（一级筛选），第二行按开票日期与类目标签（基于一级结果的二级筛选）
             var g2 = new GroupBox { Text = "筛选", Dock = DockStyle.Fill, Height = 80 };
             var row1 = new FlowLayoutPanel { Dock = DockStyle.Top, WrapContents = true, Height = 32 };
             var row2 = new FlowLayoutPanel { Dock = DockStyle.Top, WrapContents = true, Height = 32 };
-            chkDate = new CheckBox { Text = "开票日期", AutoSize = true, Margin = new Padding(3, 6, 3, 3) };
-            dtFrom = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
-            dtTo = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
             cmbCompany = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 270 };
             PopulateCompanyCombo();
             txtCName = new TextBox { Width = 220 };
             txtCTax = new TextBox { Width = 170 };
-            row1.Controls.Add(chkDate); row1.Controls.Add(dtFrom); row1.Controls.Add(L("至")); row1.Controls.Add(dtTo);
-            var lblCat = L("类目标签："); lblCat.Margin = new Padding(12, 6, 3, 3);
+            row1.Controls.Add(L("公司抬头：")); row1.Controls.Add(cmbCompany);
+            lblCName = L("公司名称："); lblCTax = L("税号：");
+            row1.Controls.Add(lblCName); row1.Controls.Add(txtCName);
+            row1.Controls.Add(lblCTax); row1.Controls.Add(txtCTax);
+
+            chkDate = new CheckBox { Text = "开票日期", AutoSize = true, Margin = new Padding(3, 6, 3, 3) };
+            dtFrom = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
+            dtTo = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
+            var lblCat = L("类目标签："); lblCat.Margin = new Padding(14, 6, 3, 3);
             btnCategory = new Button { Text = "全部（不筛选） ▾", AutoSize = true, MaximumSize = new Size(260, 0), AutoEllipsis = true };
             btnCategory.Click += (s, e) => ShowCategoryDropDown();
             btnClearCategory = new Button { Text = "清空", AutoSize = true, Enabled = false };
             btnClearCategory.Click += (s, e) => ClearCategoryFilter();
-            row1.Controls.Add(lblCat); row1.Controls.Add(btnCategory); row1.Controls.Add(btnClearCategory);
+            row2.Controls.Add(chkDate); row2.Controls.Add(dtFrom); row2.Controls.Add(L("至")); row2.Controls.Add(dtTo);
+            row2.Controls.Add(lblCat); row2.Controls.Add(btnCategory); row2.Controls.Add(btnClearCategory);
             InitCategoryDropDown();
-            row2.Controls.Add(L("公司抬头："));  row2.Controls.Add(cmbCompany);
-            lblCName = L("公司名称："); lblCTax = L("税号：");
-            row2.Controls.Add(lblCName); row2.Controls.Add(txtCName);
-            row2.Controls.Add(lblCTax); row2.Controls.Add(txtCTax);
+
             g2.Controls.Add(row2); g2.Controls.Add(row1);
             fitFilter = () =>
             {
@@ -217,7 +219,7 @@ namespace PiaoMate
             };
             g2.Resize += (s, e) => fitFilter();
             root.Controls.Add(g2, 0, 1);
-            EventHandler refilter = (s, e) => { if (!suppress) { UpdateCustomEnabled(); Refilter(); } };
+            EventHandler refilter = (s, e) => { if (!suppress) { UpdateCustomEnabled(); RefreshAvailableCategories(); Refilter(); } };
             chkDate.CheckedChanged += refilter; dtFrom.ValueChanged += refilter; dtTo.ValueChanged += refilter;
             cmbCompany.SelectedIndexChanged += refilter; txtCName.TextChanged += refilter; txtCTax.TextChanged += refilter;
 
@@ -1183,11 +1185,12 @@ namespace PiaoMate
             categoryDropDown.Items.Add(host);
         }
 
+        /// <summary>基于当前一级筛选（公司抬头与开票日期）的结果，动态刷新二级类目标签可选集合与张数。</summary>
         void RefreshAvailableCategories()
         {
             var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             int dummy;
-            foreach (var inv in DeduplicateInvoices(all, out dummy))
+            foreach (var inv in DeduplicateInvoices(all.Where(PassPrimaryFilter), out dummy))
             {
                 foreach (var tag in inv.CategoryTags)
                 {
@@ -1269,7 +1272,8 @@ namespace PiaoMate
         }
 
         // ---------- 筛选 / 显示 ----------
-        bool Pass(Invoice i)
+        /// <summary>一级筛选：公司抬头与开票日期。</summary>
+        bool PassPrimaryFilter(Invoice i)
         {
             if (!i.Ok) return false;
             if (chkDate.Checked)
@@ -1291,7 +1295,13 @@ namespace PiaoMate
                 if (n.Length > 0 && !i.BuyerName.Contains(n)) return false;
                 if (t.Length > 0 && !string.Equals(i.BuyerTaxId, t, StringComparison.OrdinalIgnoreCase)) return false;
             }
-            return MatchesCategoryFilter(i, selectedCategories);
+            return true;
+        }
+
+        /// <summary>最终筛选：一级筛选（公司抬头/日期）AND 二级筛选（类目标签多选 OR）。</summary>
+        bool Pass(Invoice i)
+        {
+            return PassPrimaryFilter(i) && MatchesCategoryFilter(i, selectedCategories);
         }
 
         internal class DuplicateGroup

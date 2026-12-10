@@ -2219,6 +2219,16 @@ static class T
                 refilter.Invoke(form, null);
                 Eq(1, shownList.Count, "甲公司 AND 餐饮服务 仅显示 1 张");
                 Eq("1001", shownList[0].Number, "精确命中甲公司餐饮发票");
+
+                // 级联二级筛选：切换到「乙公司」后，类目标签可选集合只保留乙公司的标签（不含甲公司独有的「运输服务」与「生产生活服务」）
+                var availCats = (List<string>)typeof(MainForm).GetField("availableCategories", flags).GetValue(form);
+                selCats.Add("运输服务"); // 故意勾选甲公司独有标签
+                cmb.SelectedIndex = 2;  // 切换为乙公司（触发 SelectedIndexChanged -> RefreshAvailableCategories + Refilter）
+                Eq(1, availCats.Count, "切换乙公司后二级类目标签集合仅剩乙公司的 1 个标签");
+                Eq("餐饮服务", availCats[0], "乙公司可选标签为「餐饮服务」");
+                Eq(false, selCats.Contains("运输服务"), "切换公司后自动清除新公司不存在的已选标签");
+                Eq(1, shownList.Count, "切换乙公司后列表正确显示乙公司的 1 张发票");
+                Eq("1003", shownList[0].Number, "命中乙公司发票");
             }
         }
         finally
