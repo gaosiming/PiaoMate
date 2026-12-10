@@ -105,6 +105,30 @@ namespace PiaoMate
         }
 
         /// <summary>
+        /// 针对图片 OCR 发票：若 18 位税号精确命中某已知公司，但 OCR 识别的抬头与标准名称差 1~2 个形近字，
+        /// 返回建议修正的标准公司名供用户肉眼核对确认；否则返回 null。
+        /// </summary>
+        public static string SuggestOcrBuyerName(Invoice inv, IList<KeyValuePair<string, string>> knownCompanies)
+        {
+            if (inv == null || !inv.Ok || knownCompanies == null || knownCompanies.Count == 0) return null;
+            if (!ImageInvoiceParser.IsImagePath(inv.Path) && !ImageInvoiceParser.IsImagePath(inv.FileName)) return null;
+            string tax = (inv.BuyerTaxId ?? "").Trim();
+            string name = (inv.BuyerName ?? "").Trim();
+            if (tax.Length != 18 || name.Length == 0) return null;
+            foreach (var c in knownCompanies)
+            {
+                if (c.Value.Length == 18 && string.Equals(c.Value, tax, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase)) return null;
+                    int maxDist = c.Key.Length >= 8 ? 2 : 1;
+                    if (EditDistance(name, c.Key) <= maxDist) return c.Key;
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
         /// 导入前合规校验（双向严格匹配）：
         /// 1. 购买方税号非空但不足 18 位 -> 拒收；
         /// 2. 税号匹配已知公司但抬头不一致 -> 拒收；

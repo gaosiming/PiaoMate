@@ -3,7 +3,7 @@
   <ItemGroup>
     <PackageReference Include="PdfPig" Version="0.1.9" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
-    <Compile Include="..\..\src\DownloadForm.cs;..\..\src\ChangelogForm.cs;..\..\src\DisclaimerForm.cs;..\..\src\IssueForm.cs;..\..\src\ShellHelper.cs;..\..\src\FolderPicker.cs;..\..\src\MainForm.cs;..\..\src\OrganizeForm.cs;..\..\src\HistoryForm.cs;..\..\src\UpdateForm.cs" />
+    <Compile Include="..\..\src\DownloadForm.cs;..\..\src\ChangelogForm.cs;..\..\src\DisclaimerForm.cs;..\..\src\IssueForm.cs;..\..\src\ShellHelper.cs;..\..\src\FolderPicker.cs;..\..\src\MainForm.cs;..\..\src\OrganizeForm.cs;..\..\src\HistoryForm.cs;..\..\src\UpdateForm.cs;..\..\src\OcrConfirmForm.cs" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <Reference Include="Microsoft.VisualBasic" />
     <Reference Include="System.IO.Compression" />

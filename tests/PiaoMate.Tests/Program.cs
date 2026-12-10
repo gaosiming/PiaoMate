@@ -2097,7 +2097,7 @@ static class T
             Eq("生产生活服务", invFix.CategoryDisplay, "补全后类目标签可正常提取");
             Eq("*生产生活服务*餐饮服务", new OcrCache(Path.Combine(tmpVal, "ocr_fix.tsv")).TryGet(Organizer.Hash(imgFix)).Item, "补全结果已持久化到 OcrCache");
 
-            // 图片 OCR 抬头与税号不匹配时一律拒收；抬头税号均匹配且仅漏识行首 * 时，经确认补全并归档
+            // 所有图片 OCR 发票导入前必触发 ConfirmOcrInvoice：用户取消则跳过；用户纠偏并确认后以用户结果为准写入缓存并按正确抬头归档
             string ocrImgPath = Path.Combine(tmpVal, "ocr_typo.png");
             using (var bmp = new System.Drawing.Bitmap(200, 120))
             using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.White); bmp.Save(ocrImgPath, System.Drawing.Imaging.ImageFormat.Png); }
@@ -2115,24 +2115,45 @@ static class T
             try
             {
                 var ocrStore = new OcrCache(Path.Combine(tmpVal, "ocr_typo.tsv"));
-                using (var impReject = new MainImporter(cfgVal, histVal) { ConfirmOcrFix = (i, n, it) => true, OcrCacheStore = ocrStore })
+                using (var impCancel = new MainImporter(cfgVal, histVal) { ConfirmOcrInvoice = _ => false, OcrCacheStore = ocrStore })
                 {
-                    var sRej = impReject.ImportFiles(new[] { ocrImgPath }).GetAwaiter().GetResult();
-                    Eq(0, sRej.Imported.Count, "图片抬头与税号不匹配时不入库");
-                    Eq(1, sRej.Blocked.Count, "图片抬头与税号不匹配时严格拒收");
+                    var sCan = impCancel.ImportFiles(new[] { ocrImgPath }).GetAwaiter().GetResult();
+                    Eq(0, sCan.Imported.Count, "用户取消 OCR 核对时不入库");
+                    Eq(1, sCan.Skipped.Count, "用户取消 OCR 核对时记为跳过");
                 }
-                // 抬头与税号均正确，仅漏识行首 * -> 确认后补全类目标签并归档（使用新图片文件避免命中上条错票的默认 OCR 缓存）
-                string ocrGoodPath = Path.Combine(tmpVal, "ocr_good.png");
-                using (var bmp = new System.Drawing.Bitmap(204, 120))
-                using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.White); bmp.Save(ocrGoodPath, System.Drawing.Imaging.ImageFormat.Png); }
-                typoPage.Words[1] = new OcrWordBox { Text = "名称：示例科技有限公司", Left = 60, Top = 140, Width = 240, Height = 18 };
-                using (var impAccept = new MainImporter(cfgVal, histVal) { ConfirmOcrFix = (i, n, it) => n == null && it == "*生产生活服务*餐饮服务", OcrCacheStore = ocrStore })
+                using (var impAccept = new MainImporter(cfgVal, histVal)
                 {
-                    var sAcc = impAccept.ImportFiles(new[] { ocrGoodPath }).GetAwaiter().GetResult();
-                    Eq(1, sAcc.Imported.Count, "抬头税号正确且确认补全类目标签后导入成功");
-                    Eq(0, sAcc.Blocked.Count, "校验通过不被拒收");
-                    Eq("生产生活服务", sAcc.Imported[0].Invoice.CategoryDisplay, "归档前已补全类目标签");
+                    ConfirmOcrInvoice = i => { i.BuyerName = "示例科技有限公司"; i.Item = "*生产生活服务*餐饮服务"; return true; },
+                    OcrCacheStore = ocrStore
+                })
+                {
+                    var sAcc = impAccept.ImportFiles(new[] { ocrImgPath }).GetAwaiter().GetResult();
+                    Eq(1, sAcc.Imported.Count, "用户核对纠偏并确认后导入成功");
+                    Eq(0, sAcc.Blocked.Count, "纠偏后校验通过不被拒收");
+                    Eq("示例科技有限公司", sAcc.Imported[0].Invoice.BuyerName, "以用户确认的抬头为准");
+                    Eq("生产生活服务", sAcc.Imported[0].Invoice.CategoryDisplay, "以用户确认的类目标签为准");
+                    Eq(true, sAcc.Imported[0].Target.Contains("示例科技有限公司_91110000MA00000001"), "按用户确认的标准抬头目录归档");
+                    Eq("示例科技有限公司", ocrStore.TryGet(Organizer.Hash(ocrImgPath)).BuyerName, "用户确认的抬头已写入 OCR 缓存");
                 }
+                // 测试 OcrConfirmForm UI 表单初始化与 ApplyToInvoice
+                var prevSync = System.Threading.SynchronizationContext.Current;
+                try
+                {
+                    var formInv = new Invoice { Ok = true, Path = ocrImgPath, FileName = "ocr_typo.png", Amount = 22.10m, Number = "26110000000000000055", BuyerName = "示例科技有限公可", BuyerTaxId = "91110000MA00000001", Item = "生产生活服务*餐饮服务" };
+                    using (var dlg = new OcrConfirmForm(formInv, known))
+                    {
+                        var fFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                        var tbBuyer = (TextBox)typeof(OcrConfirmForm).GetField("txtBuyer", fFlags).GetValue(dlg);
+                        var tbItem = (TextBox)typeof(OcrConfirmForm).GetField("txtItem", fFlags).GetValue(dlg);
+                        tbBuyer.Text = "示例科技有限公司";
+                        tbItem.Text = "*生产生活服务*餐饮服务";
+                        string applyErr;
+                        Eq(true, dlg.ApplyToInvoice(out applyErr), "OcrConfirmForm.ApplyToInvoice 校验通过");
+                        Eq("示例科技有限公司", formInv.BuyerName, "OcrConfirmForm 写回用户纠偏抬头");
+                        Eq("生产生活服务", formInv.CategoryDisplay, "OcrConfirmForm 写回用户纠偏类目标签");
+                    }
+                }
+                finally { System.Threading.SynchronizationContext.SetSynchronizationContext(prevSync); }
             }
             finally { ImageInvoiceParser.CustomOcrEngine = prevOcr; }
         }

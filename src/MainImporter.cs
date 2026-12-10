@@ -111,11 +111,12 @@ namespace PiaoMate
         readonly InputRouter router;
         readonly Downloader downloader;
         /// <summary>
-        /// 图片 OCR 优化确认回调（可选）：当图片发票的 18 位税号匹配标准公司但 OCR 抬头差 1~2 字、
-        /// 或项目名疑似漏识行首 '*' 时触发；返回 true 表示用户同意按建议修正并更新 OCR 缓存。
+        /// 所有图片 OCR 发票导入前的人工核对确认回调（由 UI 弹出 OcrConfirmForm）：
+        /// 返回 true 表示用户已核对/纠偏并确认（以用户确认的 Invoice 字段为准写入 OcrCache）；
+        /// 返回 false 表示用户取消/跳过该图片发票。
         /// </summary>
-        public Func<Invoice, string, string, bool> ConfirmOcrFix;
-        /// <summary>写入 OCR 修正结果时使用的缓存（默认 OcrCache.Default，测试可替换）。</summary>
+        public Func<Invoice, bool> ConfirmOcrInvoice;
+        /// <summary>写入 OCR 确认结果时使用的缓存（默认 OcrCache.Default，测试可替换）。</summary>
         internal OcrCache OcrCacheStore = null;
 
         public MainImporter(Settings cfg,
@@ -247,13 +248,13 @@ namespace PiaoMate
                 summary.Failed.Add(new ImportEntry { Source = item.Source, Invoice = inv, Detail = "不是可识别的发票：" + (inv != null ? inv.Error : "") });
                 return;
             }
+            if (!ConfirmImageOcr(inv, item.Source, summary)) return;
             string reject = InvoiceParser.ValidateForImport(inv, cfg.Companies);
             if (reject.Length > 0)
             {
                 summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = inv, Detail = reject });
                 return;
             }
-            TryApplyOcrFix(inv);
             localInvoices.Add(inv);
         }
 
@@ -294,13 +295,13 @@ namespace PiaoMate
                     foreach (var dlInv in outcome.Pdfs.Select(InvoiceParser.Parse))
                     {
                         if (BlockedByHistory(item.Source, dlInv, summary)) continue;
+                        if (!ConfirmImageOcr(dlInv, item.Source, summary)) continue;
                         string reject = InvoiceParser.ValidateForImport(dlInv, cfg.Companies);
                         if (reject.Length > 0)
                         {
                             summary.Blocked.Add(new ImportEntry { Source = item.Source, Invoice = dlInv, Detail = reject });
                             continue;
                         }
-                        TryApplyOcrFix(dlInv);
                         invs.Add(dlInv);
                     }
                     var orgRes = Organizer.Organize(invs, archiveDir, includeUnknown: true, history: history, historyNote: "下载");
@@ -339,21 +340,23 @@ namespace PiaoMate
             }
         }
 
-        void TryApplyOcrFix(Invoice inv)
+        /// <summary>所有图片 OCR 发票均弹窗让用户核对纠偏；确认后以用户结果为准写入 OcrCache。</summary>
+        bool ConfirmImageOcr(Invoice inv, string source, ImportSummary summary)
         {
-            if (inv == null || !inv.Ok || ConfirmOcrFix == null) return;
-            if (!ImageInvoiceParser.IsImagePath(inv.Path) && !ImageInvoiceParser.IsImagePath(inv.FileName)) return;
-            string sugTag;
-            string sugItem = InvoiceParser.SuggestMissingLeadingStarItem(inv.Item, out sugTag);
-            if (sugItem == null) return;
-            if (!ConfirmOcrFix(inv, null, sugItem)) return;
-            inv.Item = sugItem;
+            if (inv == null || ConfirmOcrInvoice == null) return true;
+            if (!ImageInvoiceParser.IsImagePath(inv.Path) && !ImageInvoiceParser.IsImagePath(inv.FileName)) return true;
+            if (!ConfirmOcrInvoice(inv))
+            {
+                summary.Skipped.Add(new ImportEntry { Source = source, Invoice = inv, Detail = "已取消导入该图片发票" });
+                return false;
+            }
             var cache = OcrCacheStore ?? OcrCache.Default;
             if (cache != null && !string.IsNullOrEmpty(inv.Path) && File.Exists(inv.Path))
             {
                 try { cache.Put(Organizer.Hash(inv.Path), inv); }
                 catch { }
             }
+            return true;
         }
 
         bool BlockedByHistory(string source, Invoice inv, ImportSummary summary)
