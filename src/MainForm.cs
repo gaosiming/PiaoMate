@@ -166,9 +166,7 @@ namespace PiaoMate
             dtFrom = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
             dtTo = new DateTimePicker { Format = DateTimePickerFormat.Short, Width = 105 };
             cmbCompany = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 270 };
-            cmbCompany.Items.Add("不筛选（全部）");
-            foreach (var c in cfg.Companies) cmbCompany.Items.Add(c.Key);
-            cmbCompany.Items.Add("自定义…");
+            PopulateCompanyCombo();
             txtCName = new TextBox { Width = 220 };
             txtCTax = new TextBox { Width = 170 };
             row1.Controls.Add(chkDate); row1.Controls.Add(dtFrom); row1.Controls.Add(L("至")); row1.Controls.Add(dtTo);
@@ -270,7 +268,17 @@ namespace PiaoMate
                 var paths = lv.SelectedItems.Cast<ListViewItem>().Select(i => ((Invoice)i.Tag).Path);
                 if (ShellHelper.ShowInFolder(paths) == 0) MessageBox.Show(this, "文件已不存在，请点「扫描/刷新」。", Text);
             }));
-            menu.Opening += (s, e) => { if (lv.SelectedItems.Count == 0) e.Cancel = true; };
+            menu.Items.Add(new ToolStripSeparator());
+            var miAddCompany = new ToolStripMenuItem("添加到公司抬头筛选");
+            miAddCompany.Click += (s, e) => AddCompaniesToFilter(lv.SelectedItems.Cast<ListViewItem>().Select(i => (Invoice)i.Tag));
+            menu.Items.Add(miAddCompany);
+            menu.Opening += (s, e) =>
+            {
+                if (lv.SelectedItems.Count == 0) { e.Cancel = true; return; }
+                miAddCompany.Enabled = lv.SelectedItems.Cast<ListViewItem>()
+                    .Select(i => i.Tag as Invoice)
+                    .Any(inv => inv != null && inv.Ok && !string.IsNullOrWhiteSpace(inv.BuyerName));
+            };
             lv.ContextMenuStrip = menu;
             root.Controls.Add(lv, 0, 4);
 
@@ -586,7 +594,15 @@ namespace PiaoMate
             chkDate.Checked = cfg.DateEnabled; dtFrom.Value = cfg.DateFrom; dtTo.Value = cfg.DateTo;
             int ci = 0;
             if (cfg.CompanyChoice == "custom") ci = cfg.Companies.Count + 1;
-            else for (int k = 0; k < cfg.Companies.Count; k++) if (cfg.Companies[k].Value == cfg.CompanyChoice) ci = k + 1;
+            else if (cfg.CompanyChoice.Length > 0)
+            {
+                for (int k = 0; k < cfg.Companies.Count; k++)
+                {
+                    if ((cfg.Companies[k].Value.Length > 0 && string.Equals(cfg.Companies[k].Value, cfg.CompanyChoice, StringComparison.OrdinalIgnoreCase))
+                        || string.Equals(cfg.Companies[k].Key, cfg.CompanyChoice, StringComparison.OrdinalIgnoreCase))
+                    { ci = k + 1; break; }
+                }
+            }
             cmbCompany.SelectedIndex = ci;
             txtTarget.Text = cfg.Target;
             suppress = false;
@@ -598,7 +614,8 @@ namespace PiaoMate
             cfg.Recurse = chkRecurse.Checked;
             cfg.DateEnabled = chkDate.Checked; cfg.DateFrom = dtFrom.Value.Date; cfg.DateTo = dtTo.Value.Date;
             int sc = cmbCompany.SelectedIndex;
-            cfg.CompanyChoice = sc <= 0 ? "" : (sc > cfg.Companies.Count ? "custom" : cfg.Companies[sc - 1].Value); if (prevCustom) { cfg.CustomName = txtCName.Text.Trim(); cfg.CustomTaxId = txtCTax.Text.Trim(); }
+            cfg.CompanyChoice = sc <= 0 ? "" : (sc > cfg.Companies.Count ? "custom" : (cfg.Companies[sc - 1].Value.Length > 0 ? cfg.Companies[sc - 1].Value : cfg.Companies[sc - 1].Key));
+            if (prevCustom) { cfg.CustomName = txtCName.Text.Trim(); cfg.CustomTaxId = txtCTax.Text.Trim(); }
             cfg.Target = txtTarget.Text.Trim();
             if (lv != null && lv.Columns.Count > 1) cfg.MainColOrder = GetColumnOrder(lv);
         }
@@ -631,6 +648,56 @@ namespace PiaoMate
                 if (used.Add(listView.Columns[i])) ordered.Add(listView.Columns[i]);
             listView.Columns[0].DisplayIndex = 0;
             for (int i = 0; i < ordered.Count; i++) ordered[i].DisplayIndex = i + 1;
+        }
+
+        void PopulateCompanyCombo()
+        {
+            cmbCompany.Items.Clear();
+            cmbCompany.Items.Add("不筛选（全部）");
+            foreach (var c in cfg.Companies) cmbCompany.Items.Add(c.Key);
+            cmbCompany.Items.Add("自定义…");
+        }
+
+        void RebuildCompanyCombo(int prevIndex, int prevCount)
+        {
+            bool was = suppress; suppress = true;
+            bool wasCustom = prevIndex == prevCount + 1;
+            PopulateCompanyCombo();
+            int nextIndex = wasCustom ? cfg.Companies.Count + 1 : Math.Max(0, Math.Min(prevIndex, cfg.Companies.Count));
+            cmbCompany.SelectedIndex = nextIndex;
+            suppress = was;
+            UpdateCustomEnabled();
+        }
+
+        /// <summary>将发票中的购买方抬头与税号添加到本地筛选下拉框，并立即保存到配置文件。</summary>
+        internal int AddCompaniesToFilter(IEnumerable<Invoice> invoices, bool persist = true)
+        {
+            int prevIndex = cmbCompany.SelectedIndex;
+            int prevCount = cfg.Companies.Count;
+            var added = new List<string>();
+            var updated = new List<string>();
+            int exists = 0;
+            foreach (var inv in invoices ?? Enumerable.Empty<Invoice>())
+            {
+                if (inv == null || !inv.Ok) continue;
+                var res = cfg.AddCompany(inv.BuyerName, inv.BuyerTaxId);
+                if (res == Settings.AddCompanyResult.Added) added.Add(inv.BuyerName.Trim());
+                else if (res == Settings.AddCompanyResult.Updated) updated.Add(inv.BuyerName.Trim());
+                else if (res == Settings.AddCompanyResult.Exists) exists++;
+            }
+            if (added.Count == 0 && updated.Count == 0)
+            {
+                if (exists > 0) lblStatus.Text = "所选发票的公司抬头已在筛选下拉框中。";
+                return 0;
+            }
+            RebuildCompanyCombo(prevIndex, prevCount);
+            SaveFromUi();
+            if (persist) cfg.Save();
+            var parts = new List<string>();
+            if (added.Count > 0) parts.Add("已添加 " + added.Count + " 个公司抬头到筛选下拉框（" + string.Join("、", added.Take(3)) + (added.Count > 3 ? " 等" : "") + "）");
+            if (updated.Count > 0) parts.Add("已补全 " + updated.Count + " 个公司税号");
+            lblStatus.Text = string.Join("，", parts) + "，已保存到本地配置。";
+            return added.Count + updated.Count;
         }
 
         /// <summary>公司名/税号框：自定义时可编辑；备选公司显示其名称税号(只读)；不筛选时为空(只读)。</summary>
@@ -774,31 +841,29 @@ namespace PiaoMate
             bar.Visible = false; btnScan.Enabled = true;
             Refilter();
             int bad = all.Count(i => !i.Ok);
-            if (bad > 0) lblStatus.Text += "    （" + bad + " 个 PDF 无法识别，已灰色显示）";
-            if (all.Count == 0) lblStatus.Text = "发票目录中还没有 PDF，可直接拖入/粘贴发票或链接，也可用顶部的「整理发票」「下载发票」添加。";
+            if (bad > 0) lblStatus.Text += "    （" + bad + " 个文件无法识别，已灰色显示）";
+            if (all.Count == 0) lblStatus.Text = "发票目录中还没有发票文件，可直接拖入/粘贴发票或链接，也可用顶部的「整理发票」「下载发票」添加。";
         }
 
         internal static List<string> EnumeratePdfs(string dir, bool recurse)
         {
             var list = new List<string>();
-            var opt = SearchOption.TopDirectoryOnly;
-            if (recurse) opt = SearchOption.AllDirectories;
             try
             {
-                if (!recurse) list.AddRange(Directory.GetFiles(dir, "*.pdf", opt));
+                if (!recurse) list.AddRange(Directory.GetFiles(dir).Where(XmlInvoiceParser.IsInvoicePath));
                 else
                 {
                     var stack = new Stack<string>(); stack.Push(dir);
                     while (stack.Count > 0)
                     {
                         string d = stack.Pop();
-                        try { list.AddRange(Directory.GetFiles(d, "*.pdf")); } catch { }
+                        try { list.AddRange(Directory.GetFiles(d).Where(XmlInvoiceParser.IsInvoicePath)); } catch { }
                         try { foreach (var s in Directory.GetDirectories(d)) stack.Push(s); } catch { }
                     }
                 }
             }
             catch { }
-            return list.Where(f => f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToList();
+            return list;
         }
 
         // ---------- 筛选 / 显示 ----------
@@ -814,7 +879,8 @@ namespace PiaoMate
             if (m >= 1 && m <= cfg.Companies.Count)
             {
                 var c = cfg.Companies[m - 1];
-                return string.Equals(i.BuyerTaxId, c.Value, StringComparison.OrdinalIgnoreCase) || i.BuyerName == c.Key;
+                return (c.Value.Length > 0 && string.Equals(i.BuyerTaxId, c.Value, StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(i.BuyerName, c.Key, StringComparison.OrdinalIgnoreCase);
             }
             if (m == cfg.Companies.Count + 1)
             {
@@ -925,10 +991,24 @@ namespace PiaoMate
             return true;
         }
 
+        internal static decimal SumUniqueAmount(IEnumerable<Invoice> invoices)
+        {
+            decimal sum = 0m;
+            var seenNums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var i in invoices)
+            {
+                if (i == null || !i.Ok) continue;
+                string num = string.IsNullOrWhiteSpace(i.Number) ? "" : i.Number.Trim();
+                if (num.Length > 0 && !seenNums.Add(num)) continue;
+                sum += i.Amount;
+            }
+            return sum;
+        }
+
         void UpdateStatus()
         {
             var sel = Selected();
-            decimal sum = sel.Sum(i => i.Amount);
+            decimal sum = SumUniqueAmount(sel);
             string s = "显示 " + shown.Count + " / 共 " + all.Count(i => i.Ok) + " 张；已选 " + sel.Count + " 张，合计 " + sum.ToString("F2", CultureInfo.InvariantCulture) + " 元";
             long t;
             if (TryTarget(out t))

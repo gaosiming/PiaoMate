@@ -194,6 +194,34 @@ namespace PiaoMate
             return builtin;
         }
 
+        /// <summary>新增备选公司结果。</summary>
+        public enum AddCompanyResult { Invalid, Added, Updated, Exists }
+
+        /// <summary>
+        /// 添加一条备选公司（名称、税号），自动去重：
+        /// 税号已存在或同名已存在时不重复添加；原记录无税号而新记录有税号时自动补全税号。
+        /// </summary>
+        public AddCompanyResult AddCompany(string name, string taxId)
+        {
+            name = CleanLine(name).Trim();
+            taxId = CleanLine(taxId).Trim();
+            if (name.Length == 0) return AddCompanyResult.Invalid;
+            if (taxId.Length > 0 && Companies.Any(c => c.Value.Length > 0 && string.Equals(c.Value, taxId, StringComparison.OrdinalIgnoreCase)))
+                return AddCompanyResult.Exists;
+            for (int i = 0; i < Companies.Count; i++)
+            {
+                if (!string.Equals(Companies[i].Key, name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (Companies[i].Value.Length == 0 && taxId.Length > 0)
+                {
+                    Companies[i] = new KeyValuePair<string, string>(Companies[i].Key, taxId);
+                    return AddCompanyResult.Updated;
+                }
+                if (taxId.Length == 0 || Companies[i].Value.Length == 0) return AddCompanyResult.Exists;
+            }
+            Companies.Add(new KeyValuePair<string, string>(name, taxId));
+            return AddCompanyResult.Added;
+        }
+
         public static List<KeyValuePair<string, string>> ParseCompanies(string text)
         {
             var l = new List<KeyValuePair<string, string>>();

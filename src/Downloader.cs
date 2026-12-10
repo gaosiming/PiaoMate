@@ -100,8 +100,8 @@ namespace PiaoMate
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { st.Errors.Add(ex.Message); }
             }
-            if (!o.Ok) { o.Message = FailMessage(st); o.NeedsBrowser = st.Site != null ? st.SiteNeedsBrowser : (st.SawHtml && !st.SawOfd); }
-            else o.Message = "已下载 " + o.Pdfs.Count + " 个 PDF";
+            if (!o.Ok) { o.Message = FailMessage(st); o.NeedsBrowser = st.Site != null ? st.SiteNeedsBrowser : st.SawHtml; }
+            else o.Message = "已下载 " + o.Pdfs.Count + " 个发票文件";
             return o;
         }
 
@@ -120,14 +120,14 @@ namespace PiaoMate
                 if (r.NeedsBrowser) o.NeedsBrowser = true;
                 if (!r.Ok) msgs.Add(r.Message);
             }
-            o.Message = o.Ok ? "已下载 " + o.Pdfs.Count + " 个 PDF" : string.Join("；", msgs.Distinct());
+            o.Message = o.Ok ? "已下载 " + o.Pdfs.Count + " 个发票文件" : string.Join("；", msgs.Distinct());
             return o;
         }
 
         class State
         {
             public string SaveDir; public CancellationToken Ct;
-            public int Fetches; public bool SawOfd, SawHtml, SawImageNoQr;
+            public int Fetches; public bool SawHtml, SawImageNoQr;
             /// <summary>命中的平台适配器名称及其结果说明。</summary>
             public string Site, SiteMessage = "", HtmlHost = "";
             public bool SiteNeedsBrowser;
@@ -140,14 +140,13 @@ namespace PiaoMate
             string m;
             if (st.Site != null)
                 return "【" + st.Site + "】" + st.SiteMessage.TrimEnd('。') + "。" +
-                       (st.SiteNeedsBrowser ? "可双击此行在内置浏览器中继续，或点「在浏览器打开」手动下载。" : "请点「在浏览器打开」手动下载，下载后把 PDF 拖入本窗口即可自动整理。");
-            if (st.SawOfd) m = "页面只提供了 OFD/XML 等格式，未找到 PDF。";
-            else if (st.SawImageNoQr) m = "链接是图片，但其中未识别到二维码。";
-            else if (st.SawHtml) m = "未能在页面中自动找到 PDF 下载地址（可能需要手动点击、输入验证码或在微信/支付宝中打开）。" +
+                       (st.SiteNeedsBrowser ? "可双击此行在内置浏览器中继续，或点「在浏览器打开」手动下载。" : "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。");
+            if (st.SawImageNoQr) m = "链接是图片，但其中未识别到二维码。";
+            else if (st.SawHtml) m = "未能在页面中自动找到发票下载地址（可能需要手动点击、输入验证码或在微信/支付宝中打开）。" +
                                      (st.HtmlHost.Length > 0 ? "该开票平台（" + st.HtmlHost + "）尚未专门适配，可把链接发给开发者适配。" : "");
             else if (st.Errors.Count > 0) m = "访问失败：" + st.Errors[0].TrimEnd('。') + "。";
             else m = "未能下载。";
-            return m + "请点「在浏览器打开」手动下载，下载后把 PDF 拖入本窗口即可自动整理。";
+            return m + "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。";
         }
 
         async Task Visit(Uri uri, int depth, State st, DownloadOutcome o, bool top)
@@ -165,9 +164,10 @@ namespace PiaoMate
             if (r.FinalUri != null) st.Visited.Add(r.FinalUri.AbsoluteUri);
             Uri baseUri = r.FinalUri ?? uri;
 
-            if (IsPdf(r.Body))
+            string invoiceExt = DetectInvoiceExt(r, baseUri);
+            if (invoiceExt != null)
             {
-                o.Pdfs.Add(Save(r, baseUri, st.SaveDir));
+                o.Pdfs.Add(Save(r, baseUri, st.SaveDir, invoiceExt));
                 return;
             }
             if (IsImage(r))
@@ -185,7 +185,11 @@ namespace PiaoMate
                 return;
             }
             string ct = (r.ContentType ?? "").ToLowerInvariant();
-            if (Regex.IsMatch(ct, "ofd|xml") && !ct.Contains("html")) { st.SawOfd = true; return; }
+            if (!ct.Contains("html") && (IsOfd(baseUri.AbsoluteUri) || Regex.IsMatch(ct, "ofd|xml")))
+            {
+                st.Errors.Add("链接内容不是可识别的数电发票（OFD/XML）");
+                return;
+            }
             if (r.Body.Length > 4 * 1024 * 1024) return;
             st.SawHtml = true;
             if (st.HtmlHost.Length == 0) st.HtmlHost = baseUri.Host;
@@ -202,7 +206,7 @@ namespace PiaoMate
                 int got = o.Pdfs.Count;
                 foreach (var f in sr.Files) await Visit(f, depth + 1, st, o, false);
                 if (o.Pdfs.Count > got) return;
-                st.SiteMessage = sr.Message.Length > 0 ? sr.Message : "平台返回的 PDF 地址无法下载";
+                st.SiteMessage = sr.Message.Length > 0 ? sr.Message : "平台返回的发票地址无法下载";
                 st.SiteNeedsBrowser = sr.NeedsBrowser;
                 return;
             }
@@ -210,9 +214,8 @@ namespace PiaoMate
             int before = o.Pdfs.Count;
             foreach (var c in ExtractCandidates(html, baseUri))
             {
-                if (IsOfd(c.AbsoluteUri)) { st.SawOfd = true; continue; }
                 await Visit(c, depth + 1, st, o, false);
-                // 已从此页面拿到 PDF 就不再尝试其余候选，避免下载重复/无关文件
+                // 已从此页面拿到发票文件就不再尝试其余候选，避免下载重复/无关文件
                 if (o.Pdfs.Count > before) return;
             }
         }
@@ -241,7 +244,20 @@ namespace PiaoMate
                    (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') || (b[0] == 'B' && b[1] == 'M');
         }
 
-        internal static bool IsOfd(string u) { return Regex.IsMatch(u, @"\.(ofd|xml)(\?|$)|[?&](type|format|fileType)=(ofd|xml)\b", RegexOptions.IgnoreCase); }
+        /// <summary>识别响应体是否为可支持的发票文件，返回对应扩展名（.pdf/.ofd/.xml），否则返回 null。</summary>
+        internal static string DetectInvoiceExt(FetchResult r, Uri baseUri)
+        {
+            if (r == null || r.Body == null || r.Body.Length == 0) return null;
+            if (IsPdf(r.Body)) return ".pdf";
+            if (XmlInvoiceParser.IsOfdBytes(r.Body)) return ".ofd";
+            string ct = (r.ContentType ?? "").ToLowerInvariant();
+            if (!ct.Contains("html") && XmlInvoiceParser.IsXmlBytes(r.Body) &&
+                XmlInvoiceParser.ParseXml(r.Body, r.FileName).Ok)
+                return ".xml";
+            return null;
+        }
+
+        internal static bool IsOfd(string u) { return Regex.IsMatch(u, @"\.(ofd|xml)(\?|$)|[?&](type|format|fileType|fmt)=(ofd|xml)\b", RegexOptions.IgnoreCase); }
 
         static readonly Regex SkipRe = new Regex(@"\.(css|js|png|jpe?g|gif|ico|svg|webp|woff2?|ttf|eot|map|mp3|mp4)(\?|#|$)", RegexOptions.IgnoreCase);
 
@@ -250,10 +266,12 @@ namespace PiaoMate
         /// <summary>网址本身像下载地址；<see cref="ExtractCandidates"/> 结果中不满足的只是页面跳转。</summary>
         internal static bool LooksLikeDownload(Uri u)
         {
-            return u.AbsoluteUri.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0 || DownloadWordRe.IsMatch(u.AbsoluteUri);
+            return u.AbsoluteUri.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0
+                || IsOfd(u.AbsoluteUri)
+                || DownloadWordRe.IsMatch(u.AbsoluteUri);
         }
 
-        /// <summary>从 HTML/JSON 文本中提取可能指向 PDF 的链接，按可能性排序。</summary>
+        /// <summary>从 HTML/JSON 文本中提取可能指向发票（PDF/OFD/XML）的链接，按可能性排序（优先 PDF）。</summary>
         public static List<Uri> ExtractCandidates(string html, Uri baseUri)
         {
             var scored = new List<KeyValuePair<Uri, int>>();
@@ -272,7 +290,9 @@ namespace PiaoMate
                 string s = u.AbsoluteUri.ToLowerInvariant();
                 int score = bonus;
                 if (Regex.IsMatch(u.AbsolutePath, @"\.pdf$", RegexOptions.IgnoreCase)) score += 100;
+                else if (Regex.IsMatch(u.AbsolutePath, @"\.(ofd|xml)$", RegexOptions.IgnoreCase)) score += 80;
                 else if (s.Contains("pdf")) score += 60;
+                else if (IsOfd(u.AbsoluteUri)) score += 45;
                 if (DownloadWordRe.IsMatch(s)) score += 30;
                 if (score <= 0) return;
                 if (!seen.Add(u.AbsoluteUri)) return;
@@ -286,7 +306,7 @@ namespace PiaoMate
                 add(m.Groups[1].Value, 70);
             foreach (Match m in Regex.Matches(text, @"(?:href|src|data-url|data-src|data-href)\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase))
                 add(m.Groups[1].Value, 0);
-            foreach (Match m in Regex.Matches(text, @"[""']((?:https?:)?//[^""'\s<>]+|/[^""'\s<>]*pdf[^""'\s<>]*)[""']", RegexOptions.IgnoreCase))
+            foreach (Match m in Regex.Matches(text, @"[""']((?:https?:)?//[^""'\s<>]+|/[^""'\s<>]*(?:pdf|ofd|xml)[^""'\s<>]*)[""']", RegexOptions.IgnoreCase))
                 add(m.Groups[1].Value, 0);
             foreach (Match m in UrlRe.Matches(text)) add(m.Value, 0);
             return scored.OrderByDescending(k => k.Value).Select(k => k.Key).Take(8).ToList();
@@ -301,19 +321,20 @@ namespace PiaoMate
             return (enc ?? Encoding.UTF8).GetString(body);
         }
 
-        static string Save(FetchResult r, Uri uri, string dir)
+        static string Save(FetchResult r, Uri uri, string dir, string ext = ".pdf")
         {
             Directory.CreateDirectory(dir);
+            if (string.IsNullOrEmpty(ext)) ext = ".pdf";
             string name = Organizer.Sanitize(r.FileName);
             if (name.Length == 0)
             {
                 string last = "";
                 try { last = Organizer.Sanitize(Uri.UnescapeDataString(uri.Segments.LastOrDefault() ?? "")); } catch { }
-                name = last.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? last : "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".pdf";
+                name = last.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? last : "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ext;
             }
-            if (!name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) name += ".pdf";
+            if (!name.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) name += ext;
             string target = Path.Combine(dir, name);
-            for (int k = 2; File.Exists(target); k++) target = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "(" + k + ").pdf");
+            for (int k = 2; File.Exists(target); k++) target = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "(" + k + ")" + ext);
             File.WriteAllBytes(target, r.Body);
             return target;
         }

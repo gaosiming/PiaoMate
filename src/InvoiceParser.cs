@@ -48,15 +48,24 @@ namespace PiaoMate
 
         public static Invoice Parse(string path)
         {
+            if (XmlInvoiceParser.IsXmlPath(path)) return XmlInvoiceParser.ParseXml(path);
+            if (XmlInvoiceParser.IsOfdPath(path)) return XmlInvoiceParser.ParseOfd(path);
             var inv = new Invoice { Path = path, FileName = System.IO.Path.GetFileName(path) };
             return Read(inv, options => PdfDocument.Open(path, options));
         }
 
-        /// <summary>解析内存中的 PDF（尚未保存到磁盘），返回的 Invoice.Path 为空。</summary>
-        public static Invoice Parse(byte[] pdf, string fileName)
+        /// <summary>解析内存中的发票（PDF/XML/OFD，尚未保存到磁盘），返回的 Invoice.Path 为空。</summary>
+        public static Invoice Parse(byte[] data, string fileName)
         {
+            if (XmlInvoiceParser.IsXmlPath(fileName)) return XmlInvoiceParser.ParseXml(data, fileName);
+            if (XmlInvoiceParser.IsOfdPath(fileName)) return XmlInvoiceParser.ParseOfd(data, fileName);
+            if (!Downloader.IsPdf(data))
+            {
+                if (XmlInvoiceParser.IsOfdBytes(data)) return XmlInvoiceParser.ParseOfd(data, fileName);
+                if (XmlInvoiceParser.IsXmlBytes(data)) return XmlInvoiceParser.ParseXml(data, fileName);
+            }
             var inv = new Invoice { Path = "", FileName = fileName ?? "" };
-            return Read(inv, options => PdfDocument.Open(pdf, options));
+            return Read(inv, options => PdfDocument.Open(data, options));
         }
 
         static Invoice Read(Invoice inv, Func<ParsingOptions, PdfDocument> open)

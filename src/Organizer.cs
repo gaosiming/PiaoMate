@@ -47,14 +47,27 @@ namespace PiaoMate
             return tax.Length > 0 ? name + "_" + tax : name;
         }
 
-        /// <summary>整理后的文件名：金额_抬头_税号_发票号_开票日期(yyyyMMdd).pdf（无税号/发票号/日期时省略该项）</summary>
+        /// <summary>整理后的文件名：金额_抬头_税号_发票号_开票日期(yyyyMMdd).扩展名（默认 .pdf，保留 .xml/.ofd；无税号/发票号/日期时省略该项）</summary>
         public static string FileName(Invoice inv)
         {
             string num = Sanitize(inv.Number);
             string s = inv.Amount.ToString("F2", CultureInfo.InvariantCulture) + "_" + FolderName(inv);
             if (num.Length > 0) s += "_" + num;
             if (inv.Date.HasValue) s += "_" + inv.Date.Value.ToString("yyyyMMdd");
-            return s + ".pdf";
+            string ext = InvoiceExt(inv);
+            return s + ext;
+        }
+
+        static string InvoiceExt(Invoice inv)
+        {
+            string src = !string.IsNullOrEmpty(inv.Path) ? inv.Path : inv.FileName;
+            if (!string.IsNullOrEmpty(src))
+            {
+                string ext = Path.GetExtension(src);
+                if (ext.Equals(".xml", StringComparison.OrdinalIgnoreCase)) return ".xml";
+                if (ext.Equals(".ofd", StringComparison.OrdinalIgnoreCase)) return ".ofd";
+            }
+            return ".pdf";
         }
 
         /// <summary>预览目标相对路径（不考虑重名）。</summary>
@@ -64,6 +77,16 @@ namespace PiaoMate
             string fn = Sanitize(inv.FileName);
             if (fn.Length == 0) fn = "未命名.pdf";
             return Path.Combine(UnknownFolder, fn);
+        }
+
+        static bool HasOtherExtDuplicate(string dir, string stem, string ext)
+        {
+            foreach (var e in new[] { ".pdf", ".xml", ".ofd" })
+            {
+                if (e.Equals(ext, StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(Path.Combine(dir, stem + e))) return true;
+            }
+            return false;
         }
 
         public static string Hash(string path)
@@ -157,6 +180,12 @@ namespace PiaoMate
                     }
 
                     Directory.CreateDirectory(dir);
+                    if (history != null && num.Length > 0 && HasOtherExtDuplicate(dir, stem, ext))
+                    {
+                        it.Blocked = true;
+                        it.Status = "拦截：目标目录已存在同发票号文件";
+                        continue;
+                    }
                     for (int k = 2; ; k++)
                     {
                         if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(inv.Path), StringComparison.OrdinalIgnoreCase))

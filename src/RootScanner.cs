@@ -38,7 +38,7 @@ namespace PiaoMate
             if (Unrecognized > 0)
             {
                 sb.AppendLine();
-                sb.AppendLine("另有 " + Unrecognized + " 个 PDF 无法识别，不会处理。");
+                sb.AppendLine("另有 " + Unrecognized + " 个发票文件无法识别，不会处理。");
             }
             return sb.ToString().TrimEnd();
         }
@@ -79,8 +79,8 @@ namespace PiaoMate
                 if (excluded.Any(x => Settings.IsSameOrUnder(dir, x))) continue;
                 try
                 {
-                    list.AddRange(Directory.GetFiles(dir, "*.pdf")
-                        .Where(f => f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)));
+                    list.AddRange(Directory.GetFiles(dir)
+                        .Where(XmlInvoiceParser.IsInvoicePath));
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }

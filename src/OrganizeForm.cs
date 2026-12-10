@@ -79,7 +79,7 @@ namespace PiaoMate
             var help = new Label
             {
                 AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(3, 2, 3, 6),
-                Text = "按「抬头_税号」建子文件夹，文件命名为「金额_抬头_税号_发票号_开票日期.pdf」。整理核对无误后默认将原文件移入回收站（首次弹窗确认，可记住本年度不再提示）；已有导入/导出记录的发票会自动拦截。"
+                Text = "按「抬头_税号」建子文件夹，文件命名为「金额_抬头_税号_发票号_开票日期.pdf/.xml/.ofd」。整理核对无误后默认将原文件移入回收站（首次弹窗确认，可记住本年度不再提示）；已有导入/导出记录的发票会自动拦截。"
             };
             root.Controls.Add(help, 0, 1);
             void FitHelp() => help.MaximumSize =

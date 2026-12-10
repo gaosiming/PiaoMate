@@ -250,7 +250,7 @@ namespace PiaoMate
                 .ToList();
             if (pdfs.Count == 0)
             {
-                summary.Skipped.Add(new ImportEntry { Source = item.Source, Detail = "文件夹中没有可导入的 PDF" });
+                summary.Skipped.Add(new ImportEntry { Source = item.Source, Detail = "文件夹中没有可导入的发票文件（PDF/XML/OFD）" });
                 return;
             }
             // 与单个文件走同一套解析和历史门禁

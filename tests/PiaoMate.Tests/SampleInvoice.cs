@@ -1,6 +1,9 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
+using System.Security;
+using System.Text;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Writer;
 
@@ -69,6 +72,80 @@ class SampleInvoice
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         File.WriteAllBytes(path, Build());
+        return path;
+    }
+
+    /// <summary>生成虚构的数电发票标准 XML（UTF-8），并明确标注「非真实发票」。</summary>
+    public byte[] BuildXml()
+    {
+        string amt = Amount.ToString("F2", CultureInfo.InvariantCulture);
+        string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<!-- 测试样例 · 虚构数据 · 非真实发票，仅供软件测试，不得作为发票使用 -->\n"
+            + "<EInvoice>\n"
+            + "  <Header>\n"
+            + "    <EIid>" + SecurityElement.Escape(Number) + "</EIid>\n"
+            + "  </Header>\n"
+            + "  <EInvoiceData>\n"
+            + "    <SellerInformation>\n"
+            + "      <SellerIdNum>" + SecurityElement.Escape(SellerTaxId) + "</SellerIdNum>\n"
+            + "      <SellerName>" + SecurityElement.Escape(SellerName) + "</SellerName>\n"
+            + "    </SellerInformation>\n"
+            + "    <BuyerInformation>\n"
+            + "      <BuyerIdNum>" + SecurityElement.Escape(BuyerTaxId) + "</BuyerIdNum>\n"
+            + "      <BuyerName>" + SecurityElement.Escape(BuyerName) + "</BuyerName>\n"
+            + "    </BuyerInformation>\n"
+            + "    <BasicInformation>\n"
+            + "      <TotalTax-includedAmount>" + amt + "</TotalTax-includedAmount>\n"
+            + "      <RequestTime>" + Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 10:20:30</RequestTime>\n"
+            + "      <Remark>测试样例 · 虚构数据 · 非真实发票，仅供软件测试，不得作为发票使用</Remark>\n"
+            + "    </BasicInformation>\n"
+            + "    <IssuItemInformation>\n"
+            + "      <ItemName>" + SecurityElement.Escape(Item) + "</ItemName>\n"
+            + "    </IssuItemInformation>\n"
+            + "  </EInvoiceData>\n"
+            + "  <TaxSupervisionInfo>\n"
+            + "    <InvoiceNumber>" + SecurityElement.Escape(Number) + "</InvoiceNumber>\n"
+            + "    <IssueTime>" + Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "</IssueTime>\n"
+            + "  </TaxSupervisionInfo>\n"
+            + "</EInvoice>\n";
+        return Encoding.UTF8.GetBytes(xml);
+    }
+
+    public string SaveXml(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        File.WriteAllBytes(path, BuildXml());
+        return path;
+    }
+
+    /// <summary>生成虚构的数电发票 OFD 压缩包（含 OFD.xml 与内嵌发票 XML），仅供测试解析，不做版式渲染。</summary>
+    public byte[] BuildOfd()
+    {
+        using (var ms = new MemoryStream())
+        {
+            using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var ofdEntry = zip.CreateEntry("OFD.xml");
+                using (var s = ofdEntry.Open())
+                {
+                    var bytes = Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:OFD xmlns:ofd=\"http://www.ofdspec.org/2016\" DocType=\"OFD\" Version=\"1.1\"><ofd:DocBody><ofd:DocInfo><ofd:DocID>TEST-NON-REAL-INVOICE</ofd:DocID></ofd:DocInfo></ofd:DocBody></ofd:OFD>");
+                    s.Write(bytes, 0, bytes.Length);
+                }
+                var invEntry = zip.CreateEntry("Doc_0/Attachs/original_invoice.xml");
+                using (var s = invEntry.Open())
+                {
+                    var bytes = BuildXml();
+                    s.Write(bytes, 0, bytes.Length);
+                }
+            }
+            return ms.ToArray();
+        }
+    }
+
+    public string SaveOfd(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        File.WriteAllBytes(path, BuildOfd());
         return path;
     }
 

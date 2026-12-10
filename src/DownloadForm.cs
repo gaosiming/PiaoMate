@@ -116,7 +116,7 @@ namespace PiaoMate
             bDl.Click += (s, e) => AddUrlsFromBox();
             bPaste.Click += (s, e) => PasteClipboard();
             bImg.Click += (s, e) => PickFiles("图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*");
-            bPdf.Click += (s, e) => PickFiles("PDF 发票|*.pdf");
+            bPdf.Click += (s, e) => PickFiles("发票文件 (PDF/XML/OFD)|*.pdf;*.xml;*.ofd|PDF 发票|*.pdf|数电发票 XML|*.xml|数电发票 OFD|*.ofd");
             bOpenUrl.Click += (s, e) => OpenSelectedUrl();
             bClear.Click += (s, e) => { foreach (ListViewItem it in lv.Items.Cast<ListViewItem>().ToList()) if (it.SubItems[1].Text.StartsWith("已整理")) lv.Items.Remove(it); };
             f.Controls.AddRange(new Control[] { bDl, bPaste, bImg, bPdf, bIssue, bOpenUrl, bClear, bDel, bDelAll });
@@ -246,7 +246,7 @@ namespace PiaoMate
             foreach (var f in files)
             {
                 if (Directory.Exists(f)) continue;
-                if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) Enqueue(new Job { Source = f, LocalPdf = f });
+                if (XmlInvoiceParser.IsInvoicePath(f)) Enqueue(new Job { Source = f, LocalPdf = f });
                 else
                 {
                     try
@@ -255,7 +255,7 @@ namespace PiaoMate
                         using (var img = Image.FromFile(f)) b = new Bitmap(img);
                         Enqueue(new Job { Source = f, Image = b });
                     }
-                    catch { AddRow(new Job { Source = f }, "失败", "不是可识别的图片或 PDF 文件"); }
+                    catch { AddRow(new Job { Source = f }, "失败", "不是可识别的图片或 PDF/XML/OFD 文件"); }
                 }
             }
         }

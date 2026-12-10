@@ -156,14 +156,14 @@ namespace PiaoMate
             if (Directory.Exists(path)) { res.Add(new RouteItem { Kind = RouteKind.ScanFolder, Source = path, Path = path }); return; }
             RouteItem item;
             if (!File.Exists(path)) item = Unsupported(path, "文件或文件夹不存在");
-            else if (path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) item = RoutePdf(path);
+            else if (XmlInvoiceParser.IsInvoicePath(path)) item = RoutePdf(path);
             else
             {
                 List<string> codes = null;
                 try { using (var img = Image.FromFile(path)) using (var bmp = new Bitmap(img)) codes = QrDecoder.Decode(bmp); }
                 // 非图片文件时 GDI+ 抛 OutOfMemoryException
                 catch (Exception ex) when (ex is OutOfMemoryException || ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException || ex is System.Runtime.InteropServices.ExternalException) { }
-                if (codes == null) item = Unsupported(path, "不是可识别的图片或 PDF 文件");
+                if (codes == null) item = Unsupported(path, "不是可识别的图片或 PDF/XML/OFD 文件");
                 else if (codes.Count == 0) item = Unsupported(path, "图片中未识别到二维码");
                 else
                 {
@@ -240,20 +240,22 @@ namespace PiaoMate
             if (r == null || r.Body == null) return Unsupported("", "访问失败：没有返回内容");
             Uri baseUri = r.FinalUri ?? uri;
 
-            if (Downloader.IsPdf(r.Body))
+            string invoiceExt = Downloader.DetectInvoiceExt(r, baseUri);
+            if (invoiceExt != null)
             {
-                var pdf = new RouteItem { Kind = RouteKind.DownloadUrl };
+                var invItem = new RouteItem { Kind = RouteKind.DownloadUrl };
                 string hash;
                 using (var sha = SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(r.Body));
-                Gate(pdf, InvoiceParser.Parse(r.Body, r.FileName), hash);
-                return pdf;
+                string fn = !string.IsNullOrEmpty(r.FileName) ? r.FileName : ("download" + invoiceExt);
+                Gate(invItem, InvoiceParser.Parse(r.Body, fn), hash);
+                return invItem;
             }
             if (Downloader.IsImage(r)) return await ClassifyImage(r.Body, depth, visited, ct).ConfigureAwait(false);
 
             string type = (r.ContentType ?? "").ToLowerInvariant();
             if (!type.Contains("html") && (Downloader.IsOfd(baseUri.AbsoluteUri) || Regex.IsMatch(type, "ofd|xml")))
-                return Unsupported("", "链接是 OFD/XML 文件，只支持 PDF 发票");
-            if (r.Body.Length > MaxHtmlBytes) return Unsupported("", "链接内容过大且不是 PDF");
+                return Unsupported("", "链接内容不是可识别的数电发票（OFD/XML）");
+            if (r.Body.Length > MaxHtmlBytes) return Unsupported("", "链接内容过大且不是支持的发票格式");
 
             var site = SiteAdapter.Find(baseUri);
             if (site != null)
@@ -272,20 +274,18 @@ namespace PiaoMate
 
             var candidates = Downloader.ExtractCandidates(Downloader.DecodeText(r.Body, r.ContentType), baseUri)
                 .Where(c => c.AbsoluteUri != uri.AbsoluteUri && c.AbsoluteUri != baseUri.AbsoluteUri).ToList();
-            var usable = candidates.Where(c => !Downloader.IsOfd(c.AbsoluteUri)).ToList();
-            if (usable.Any(Downloader.LooksLikeDownload)) return new RouteItem { Kind = RouteKind.DownloadUrl };
+            if (candidates.Any(Downloader.LooksLikeDownload)) return new RouteItem { Kind = RouteKind.DownloadUrl };
             // 其余是页面跳转（meta refresh、location.href 等），跟过去才知道是下载页还是开票页
             RouteItem browser = null;
-            foreach (var next in usable)
+            foreach (var next in candidates)
             {
                 var target = await Classify(next, depth + 1, visited, ct).ConfigureAwait(false);
                 if (target.Kind == RouteKind.DownloadUrl) return target;
                 if (target.Kind == RouteKind.IssueInBrowser && browser == null) browser = target;
             }
-            if (candidates.Count > usable.Count) return Unsupported("", "页面只提供了 OFD/XML 等格式，未找到 PDF");
             // 浏览器从原网址打开即可，跳转由它自己完成
             if (browser != null) { browser.Url = ""; return browser; }
-            return new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = "网页中没有 PDF 下载地址，可能是开票申请页" };
+            return new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = "网页中没有发票下载地址，可能是开票申请页" };
         }
 
         /// <summary>链接指向二维码图片：按其中的网址继续判断，优先取可下载的，其次取需要浏览器的。</summary>

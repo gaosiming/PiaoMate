@@ -140,6 +140,7 @@ static class T
         AuditFixTests(f1);
         InputRouterTests(repo, f1, f2).GetAwaiter().GetResult();
         MainImportAndRecycleTests(f1, f2).GetAwaiter().GetResult();
+        XmlAndOfdTests(f1, f2).GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -337,7 +338,7 @@ static class T
             Eq(68.00m, scan.TotalAmount, "合计金额");
             Eq(true, progress.Contains(3) && progress.Contains(303), "进度从 0 到总数");
             string prompt = scan.FormatPromptSummary();
-            Eq(true, prompt.Contains("2 张") && prompt.Contains("68.00 元") && prompt.Contains(A.BuyerName + "_" + A.BuyerTaxId) && prompt.Contains("1 个 PDF 无法识别"), "弹窗概要");
+            Eq(true, prompt.Contains("2 张") && prompt.Contains("68.00 元") && prompt.Contains(A.BuyerName + "_" + A.BuyerTaxId) && prompt.Contains("1 个发票文件无法识别"), "弹窗概要");
             Eq(before, Snapshot(root), "扫描和取消导入时文件系统无变化");
 
             // 取消扫描：开始前、进行中
@@ -455,6 +456,55 @@ static class T
         string portable = Path.Combine(exeDir, "PiaoMate.config"); File.WriteAllText(portable, "Phone=2");
         Eq(portable, Settings.FindConfig(exeDir, appData), "便携配置优先");
         Eq("2", Settings.Load(portable).Phone, "配置内容可读");
+
+        // AddCompany：新增、去重、补全税号、持久化往返
+        var cfg = new Settings();
+        Eq(Settings.AddCompanyResult.Invalid, cfg.AddCompany("", "TAX1"), "AddCompany 空名称无效");
+        Eq(Settings.AddCompanyResult.Added, cfg.AddCompany("示例科技有限公司", "91110000MA00000001"), "AddCompany 首次新增");
+        Eq(Settings.AddCompanyResult.Exists, cfg.AddCompany("其他名称", "91110000ma00000001"), "AddCompany 同税号去重（忽略大小写）");
+        Eq(Settings.AddCompanyResult.Added, cfg.AddCompany("无税号公司", ""), "AddCompany 新增无税号公司");
+        Eq(Settings.AddCompanyResult.Exists, cfg.AddCompany("无税号公司", ""), "AddCompany 同名无税号去重");
+        Eq(Settings.AddCompanyResult.Updated, cfg.AddCompany("无税号公司", "91110000MA00000002"), "AddCompany 同名补全税号");
+        Eq("91110000MA00000002", cfg.Companies[1].Value, "AddCompany 税号已补全");
+        string savedCfg = Path.Combine(tmp, "added_companies.config");
+        cfg.Save(savedCfg);
+        var loadedCfg = Settings.Load(savedCfg);
+        Eq(2, loadedCfg.Companies.Count, "AddCompany 持久化往返条数");
+        Eq("示例科技有限公司", loadedCfg.Companies[0].Key, "AddCompany 持久化公司1名称");
+        Eq("91110000MA00000002", loadedCfg.Companies[1].Value, "AddCompany 持久化公司2税号");
+
+        // MainForm 右键添加到公司抬头筛选下拉框：更新下拉项、保留自定义选中、忽略无效与重复项
+        var prevSyncCtx = System.Threading.SynchronizationContext.Current;
+        try
+        {
+            var uiCfg = new Settings { CompanyChoice = "custom" };
+            var uiHist = new InvoiceHistory(Path.Combine(tmp, "ui_hist.tsv"));
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            using (var form = new MainForm(uiCfg, uiHist))
+            {
+                var cmb = (ComboBox)typeof(MainForm).GetField("cmbCompany", flags).GetValue(form);
+                var lv = (ListView)typeof(MainForm).GetField("lv", flags).GetValue(form);
+                Eq(true, lv.ContextMenuStrip.Items.Cast<ToolStripItem>().Any(i => i.Text == "添加到公司抬头筛选"), "主窗口表格右键菜单包含添加到公司抬头筛选");
+                Eq(2, cmb.Items.Count, "初始无备选公司：不筛选 + 自定义");
+                Eq(1, cmb.SelectedIndex, "初始选中自定义");
+
+                var inv1 = new Invoice { Ok = true, BuyerName = "示例科技有限公司", BuyerTaxId = "91110000MA00000001" };
+                var inv2 = new Invoice { Ok = true, BuyerName = "测试企业有限公司", BuyerTaxId = "91110000MA00000002" };
+                var invBad = new Invoice { Ok = false, BuyerName = "坏发票", BuyerTaxId = "BAD" };
+                int changed = form.AddCompaniesToFilter(new[] { inv1, inv2, inv1, invBad }, persist: false);
+                Eq(2, changed, "批量添加去重并忽略无效发票");
+                Eq(4, cmb.Items.Count, "下拉框更新为 不筛选 + 2家公司 + 自定义");
+                Eq("示例科技有限公司", cmb.Items[1].ToString(), "下拉框含公司1");
+                Eq("测试企业有限公司", cmb.Items[2].ToString(), "下拉框含公司2");
+                Eq(3, cmb.SelectedIndex, "添加后仍保持选中自定义");
+                Eq(0, form.AddCompaniesToFilter(new[] { inv1 }, persist: false), "重复添加返回 0");
+            }
+        }
+        finally
+        {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+        }
+
         Directory.Delete(tmp, true);
     }
 
@@ -934,7 +984,7 @@ static class T
                 else if (u.AbsoluteUri == Direct) r = new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "direct.pdf", Body = pdf1 };
                 else if (u.AbsoluteUri == QrImage) r = new FetchResult { FinalUri = u, ContentType = "image/png", Body = qrIssue };
                 else if (u.AbsoluteUri == "https://fp.example.test/ofd-only") r = html("<a href='/api/download?type=ofd'>下载</a>");
-                else if (u.AbsoluteUri == "https://fp.example.test/a.ofd") r = new FetchResult { FinalUri = u, ContentType = "application/octet-stream", Body = new byte[] { 80, 75, 3, 4 } };
+                else if (u.AbsoluteUri == "https://fp.example.test/a.ofd") r = new FetchResult { FinalUri = u, ContentType = "application/octet-stream", FileName = "a.ofd", Body = SampleInvoice.A.BuildOfd() };
                 else if (u.AbsoluteUri == "https://fp.example.test/jump-apply") r = html("<meta http-equiv=\"refresh\" content=\"0;url=/h5/apply\">");
                 else if (u.AbsoluteUri == "https://fp.example.test/jump-down") r = html("<script>location.href='/h5/down'</script>");
                 else if (u.AbsoluteUri == "https://fp.example.test/jump-dead") r = html("<script>location.replace('/gone')</script><form></form>");
@@ -1012,9 +1062,9 @@ static class T
             item = await one(Nuonuo + "CODE");
             Eq(true, item.Kind == RouteKind.IssueInBrowser && item.Reason.Contains("【诺诺网】") && item.Reason.Contains("验证码"), "适配器需要浏览器");
             item = await one("https://fp.example.test/ofd-only");
-            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("OFD"), "页面只有 OFD");
+            Eq(RouteKind.DownloadUrl, item.Kind, "页面只有 OFD 改为可下载分类");
             item = await one("https://fp.example.test/a.ofd");
-            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("OFD"), "OFD 直链");
+            Eq(true, item.Kind == RouteKind.DownloadUrl && item.Invoice != null && item.Invoice.Ok && item.Invoice.Number == SampleInvoice.A.Number, "OFD 直链可下载并带解析结果");
             item = await one("https://none.example.test/x");
             Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("404"), "访问失败原因");
             item = await one("https://fp.example.test/timeout");
@@ -1492,6 +1542,213 @@ static class T
             }
             Console.WriteLine("OK screenshot -> " + Path.GetFullPath(outPath));
             return 0;
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    /// <summary>数电发票 XML 与 OFD 解析、全链路路由/下载/整理/扫描以及同号 PDF+XML/OFD 去重测试（纯虚构数据）。</summary>
+    static async System.Threading.Tasks.Task XmlAndOfdTests(string f1, string f2)
+    {
+        var A = SampleInvoice.A;
+        var B = SampleInvoice.B;
+        var C = new SampleInvoice
+        {
+            Number = "26110000000000000003",
+            Date = new DateTime(2026, 9, 15),
+            BuyerName = "示例科技发展有限公司",
+            BuyerTaxId = "91110000MA00000003",
+            SellerName = "某某办公用品有限公司",
+            SellerTaxId = "91110000MA0000000Z",
+            Item = "*文具*中性笔",
+            Amount = 120.50m
+        };
+
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_xmlofd_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. 虚构 XML 正常解析 & 标注「非真实发票」
+            string xmlA = A.SaveXml(Path.Combine(tmp, "a.xml"));
+            string xmlText = File.ReadAllText(xmlA, System.Text.Encoding.UTF8);
+            Eq(true, xmlText.Contains("非真实发票"), "测试 XML 标注非真实发票");
+
+            var invXml = InvoiceParser.Parse(xmlA);
+            Eq(true, invXml.Ok, "xml.Ok");
+            Eq(A.Number, invXml.Number, "xml.Number");
+            Eq(A.Date, invXml.Date.Value, "xml.Date");
+            Eq(A.Amount, invXml.Amount, "xml.Amount");
+            Eq(A.BuyerName, invXml.BuyerName, "xml.BuyerName");
+            Eq(A.BuyerTaxId, invXml.BuyerTaxId, "xml.BuyerTaxId");
+            Eq(A.SellerName, invXml.SellerName, "xml.SellerName");
+            Eq(A.Item, invXml.Item, "xml.Item");
+
+            // 带命名空间与多明细的变体 XML（fp:eInvoice）
+            string nsXmlPath = Path.Combine(tmp, "ns.xml");
+            File.WriteAllText(nsXmlPath,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                "<!-- 非真实发票，测试用 -->\n" +
+                "<fp:eInvoice xmlns:fp=\"http://www.chinatax.gov.cn/spec/fp/example\">\n" +
+                "  <fp:InvoiceNo>26110000000000000009</fp:InvoiceNo>\n" +
+                "  <fp:IssueDate>2026年10月05日</fp:IssueDate>\n" +
+                "  <fp:Buyer><fp:BuyerName>示例科技有限公司</fp:BuyerName><fp:BuyerTaxID>91110000MA00000001</fp:BuyerTaxID></fp:Buyer>\n" +
+                "  <fp:Seller><fp:SellerName>某某服务有限公司</fp:SellerName></fp:Seller>\n" +
+                "  <fp:TaxInclusiveTotalAmount>88.60</fp:TaxInclusiveTotalAmount>\n" +
+                "  <fp:GoodsInfos><fp:GoodsInfo><fp:Item>*服务*咨询费</fp:Item></fp:GoodsInfo><fp:GoodsInfo><fp:Item>*服务*差旅费</fp:Item></fp:GoodsInfo></fp:GoodsInfos>\n" +
+                "</fp:eInvoice>", System.Text.Encoding.UTF8);
+            var invNs = XmlInvoiceParser.ParseXml(nsXmlPath);
+            Eq(true, invNs.Ok, "命名空间 XML 解析成功");
+            Eq("26110000000000000009", invNs.Number, "命名空间 XML 发票号");
+            Eq(new DateTime(2026, 10, 5), invNs.Date.Value, "命名空间 XML 中文日期");
+            Eq(88.60m, invNs.Amount, "命名空间 XML 金额");
+            Eq("*服务*咨询费；*服务*差旅费", invNs.Item, "命名空间 XML 多行项目");
+
+            // 2. 虚构 OFD 内嵌 XML 正常解析
+            string ofdB = B.SaveOfd(Path.Combine(tmp, "b.ofd"));
+            var invOfd = InvoiceParser.Parse(ofdB);
+            Eq(true, invOfd.Ok, "ofd.Ok");
+            Eq(B.Number, invOfd.Number, "ofd.Number");
+            Eq(B.Date, invOfd.Date.Value, "ofd.Date");
+            Eq(B.Amount, invOfd.Amount, "ofd.Amount");
+            Eq(B.BuyerName, invOfd.BuyerName, "ofd.BuyerName");
+            Eq(B.BuyerTaxId, invOfd.BuyerTaxId, "ofd.BuyerTaxId");
+            Eq(B.Item, invOfd.Item, "ofd.Item");
+
+            // 3. 损坏 / 非发票 XML、损坏 OFD、无内嵌 XML 的 OFD、XXE XML、缺失文件
+            string badXml = Path.Combine(tmp, "broken.xml"); File.WriteAllText(badXml, "<EInvoice><unclosed>");
+            string nonInvXml = Path.Combine(tmp, "note.xml"); File.WriteAllText(nonInvXml, "<?xml version=\"1.0\"?><note><text>hello</text></note>");
+            string xxeXml = Path.Combine(tmp, "xxe.xml"); File.WriteAllText(xxeXml, "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY x \"1\">]><EInvoice/>");
+            string badOfd = Path.Combine(tmp, "broken.ofd"); File.WriteAllText(badOfd, "not a zip");
+            string emptyOfd = Path.Combine(tmp, "noinv.ofd");
+            using (var fs = File.Create(emptyOfd))
+            using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var e = zip.CreateEntry("OFD.xml");
+                using (var s = e.Open()) { var bs = System.Text.Encoding.UTF8.GetBytes("<OFD/>"); s.Write(bs, 0, bs.Length); }
+            }
+
+            Eq(false, InvoiceParser.Parse(badXml).Ok, "损坏 XML 返回失败");
+            Eq(false, InvoiceParser.Parse(nonInvXml).Ok, "非发票 XML 返回失败");
+            Eq(false, InvoiceParser.Parse(xxeXml).Ok, "含 DTD/XXE 的 XML 拒绝解析");
+            Eq(false, InvoiceParser.Parse(badOfd).Ok, "损坏 OFD 返回失败");
+            Eq(false, InvoiceParser.Parse(emptyOfd).Ok, "无内嵌发票 XML 的 OFD 返回失败");
+            Eq(false, InvoiceParser.Parse(Path.Combine(tmp, "missing.xml")).Ok, "缺失 XML 返回失败");
+            Eq(false, InvoiceParser.Parse(Path.Combine(tmp, "missing.ofd")).Ok, "缺失 OFD 返回失败");
+
+            // 4. InputRouter 对 .xml/.ofd 本地文件与 OFD/XML 下载链接路由
+            string xmlC = C.SaveXml(Path.Combine(tmp, "c.xml"));
+            string ofdC = C.SaveOfd(Path.Combine(tmp, "c.ofd"));
+            byte[] xmlCBytes = C.BuildXml();
+            byte[] ofdBBytes = B.BuildOfd();
+
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> get = (u, ct) =>
+            {
+                FetchResult r;
+                if (u.AbsoluteUri == "https://fp.example.test/direct.xml")
+                    r = new FetchResult { FinalUri = u, ContentType = "application/xml", FileName = "direct.xml", Body = xmlCBytes };
+                else if (u.AbsoluteUri == "https://fp.example.test/direct.ofd")
+                    r = new FetchResult { FinalUri = u, ContentType = "application/octet-stream", FileName = "direct.ofd", Body = ofdBBytes };
+                else if (u.AbsoluteUri == "https://fp.example.test/page-ofd")
+                    r = new FetchResult { FinalUri = u, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes("<html><a href='/direct.ofd'>下载 OFD</a></html>") };
+                else if (u.AbsoluteUri == "https://fp.example.test/page-xml")
+                    r = new FetchResult { FinalUri = u, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes("<html><a href='/direct.xml'>下载 XML</a></html>") };
+                else throw new Exception("404");
+                return System.Threading.Tasks.Task.FromResult(r);
+            };
+            var hist = new InvoiceHistory(Path.Combine(tmp, "hist.tsv"));
+            using (var router = new InputRouter(hist, get))
+            {
+                var rFiles = await router.RouteFiles(new[] { xmlA, ofdB, badXml, nonInvXml });
+                Eq("OrganizePdf,OrganizePdf,Unsupported,Unsupported", string.Join(",", rFiles.Select(x => x.Kind)), "InputRouter 本地 XML/OFD 分类");
+                Eq(A.Number, rFiles[0].Invoice.Number, "InputRouter XML 带解析结果");
+                Eq(B.Number, rFiles[1].Invoice.Number, "InputRouter OFD 带解析结果");
+                Eq(false, rFiles[2].Reason.Contains("只支持 PDF"), "损坏 XML 不提示只支持 PDF");
+
+                var rXmlUrl = (await router.RouteText("https://fp.example.test/direct.xml")).Single();
+                Eq(true, rXmlUrl.Kind == RouteKind.DownloadUrl && rXmlUrl.Invoice != null && rXmlUrl.Invoice.Ok && rXmlUrl.Invoice.Number == C.Number, "XML 直链可下载并解析");
+                var rOfdUrl = (await router.RouteText("https://fp.example.test/direct.ofd")).Single();
+                Eq(true, rOfdUrl.Kind == RouteKind.DownloadUrl && rOfdUrl.Invoice != null && rOfdUrl.Invoice.Ok && rOfdUrl.Invoice.Number == B.Number, "OFD 直链可下载并解析");
+                var rPageOfd = (await router.RouteText("https://fp.example.test/page-ofd")).Single();
+                Eq(RouteKind.DownloadUrl, rPageOfd.Kind, "仅含 OFD 链接的页面可下载");
+                var rPageXml = (await router.RouteText("https://fp.example.test/page-xml")).Single();
+                Eq(RouteKind.DownloadUrl, rPageXml.Kind, "仅含 XML 链接的页面可下载");
+            }
+
+            // 5. Downloader 下载 OFD/XML 并保留扩展名
+            using (var dl = new Downloader(get))
+            {
+                string dlDir = Path.Combine(tmp, "dl");
+                var oOfd = await dl.FromText("https://fp.example.test/page-ofd", dlDir, System.Threading.CancellationToken.None);
+                Eq(true, oOfd.Ok && oOfd.Pdfs.Count == 1 && oOfd.Pdfs[0].EndsWith(".ofd", StringComparison.OrdinalIgnoreCase), "Downloader 下载页面 OFD 保留 .ofd");
+                Eq(B.Number, InvoiceParser.Parse(oOfd.Pdfs[0]).Number, "下载后的 OFD 可解析");
+
+                var oXml = await dl.FromText("https://fp.example.test/page-xml", dlDir, System.Threading.CancellationToken.None);
+                Eq(true, oXml.Ok && oXml.Pdfs.Count == 1 && oXml.Pdfs[0].EndsWith(".xml", StringComparison.OrdinalIgnoreCase), "Downloader 下载页面 XML 保留 .xml");
+                Eq(C.Number, InvoiceParser.Parse(oXml.Pdfs[0]).Number, "下载后的 XML 可解析");
+            }
+
+            // 6. RootScanner & MainForm.EnumeratePdfs & Organizer 支持 XML/OFD 并保留扩展名
+            string root = Path.Combine(tmp, "root");
+            var cfg = new Settings();
+            cfg.ChangeRootDir(root);
+            string dropDir = Path.Combine(root, "待整理");
+            Directory.CreateDirectory(dropDir);
+            string rootXmlC = C.SaveXml(Path.Combine(dropDir, "c.xml"));
+            string rootOfdB = B.SaveOfd(Path.Combine(dropDir, "b.ofd"));
+            var enumList = MainForm.EnumeratePdfs(dropDir, true);
+            Eq(2, enumList.Count, "MainForm.EnumeratePdfs 扫描出 XML 与 OFD");
+            var scanRes = await RootScanner.ScanOutsideLibraryAsync(cfg);
+            Eq(2, scanRes.Count, "RootScanner 扫描出根目录下的 XML 与 OFD");
+
+            var orgRes = Organizer.Organize(new[] { InvoiceParser.Parse(rootXmlC), InvoiceParser.Parse(rootOfdB) }, cfg.EffectiveArchiveDir, false, hist, "整理");
+            Eq(true, orgRes[0].Verified && orgRes[0].Target.EndsWith(".xml", StringComparison.OrdinalIgnoreCase), "Organizer 归档 XML 保留 .xml");
+            Eq(true, orgRes[1].Verified && orgRes[1].Target.EndsWith(".ofd", StringComparison.OrdinalIgnoreCase), "Organizer 归档 OFD 保留 .ofd");
+
+            // 7. 同号 PDF + XML/OFD 去重：凑金额只计一次 & 导出历史门禁互通
+            var invPdfA = InvoiceParser.Parse(f1);      // Number = A.Number, Amount = 34.92
+            var invXmlA = InvoiceParser.Parse(xmlA);    // Number = A.Number, Amount = 34.92
+            var invOfdA = InvoiceParser.Parse(A.SaveOfd(Path.Combine(tmp, "a.ofd"))); // Number = A.Number, Amount = 34.92
+            var invPdfB = InvoiceParser.Parse(f2);      // Number = B.Number, Amount = 33.08
+
+            var matchHist = new InvoiceHistory(Path.Combine(tmp, "match_hist.tsv"));
+            int skipExp, skipDup;
+            var cands = MainForm.FilterMatchCandidates(new[] { invPdfA, invXmlA, invOfdA, invPdfB }, matchHist, out skipExp, out skipDup);
+            Eq(2, cands.Count, "同号 PDF+XML+OFD 凑金额候选只保留 1 张（加上 B 共 2 张）");
+            Eq(2, skipDup, "同号去重计数为 2");
+            Eq(0, skipExp, "未导出前跳过已导出计数为 0");
+            Eq(68.00m, MainForm.SumUniqueAmount(new[] { invPdfA, invXmlA, invOfdA, invPdfB }), "状态栏同号不重复计入金额");
+            // 若未去重，34.92 + 34.92 = 69.84 会满足目标 69.00；去重后总计只有 34.92 + 33.08 = 68.00，无法凑出 69.00
+            Eq(0, Matcher.Find(cands.Select(i => i.Cents).ToList(), 6900L).Count, "同号 PDF+XML 不重复计入凑金额");
+            Eq(6800L, Matcher.Find(cands.Select(i => i.Cents).ToList(), 6800L).Sum(idx => cands[idx].Cents), "去重后正常凑出 68.00");
+
+            // 导出 XML 原文件保留 .xml 扩展名，并触发导出历史门禁拦截同号 PDF/OFD
+            string expCopyXml = Path.Combine(tmp, "to_export_a.xml");
+            File.Copy(xmlA, expCopyXml);
+            var expInv = InvoiceParser.Parse(expCopyXml);
+            string expDir = Path.Combine(tmp, "exp_out");
+            string dest = Exporter.Export(new[] { expInv }, expDir, new DateTime(2026, 12, 9, 10, 0, 0));
+            Eq(true, expInv.Path.EndsWith(".xml", StringComparison.OrdinalIgnoreCase) && File.Exists(expInv.Path), "Exporter 导出 XML 保留 .xml 扩展名");
+            Eq(true, File.ReadAllText(Path.Combine(dest, "清单.txt")).Contains(A.Number), "导出清单包含 XML 发票号");
+
+            matchHist.RecordExport(new[] { expInv }, Path.GetFileName(dest), new DateTime(2026, 12, 9, 10, 0, 0));
+            Eq(true, matchHist.FindExport(invPdfA) != null, "导出 XML 后同号 PDF 被导出历史门禁识别");
+            Eq(true, matchHist.FindExport(invOfdA) != null, "导出 XML 后同号 OFD 被导出历史门禁识别");
+
+            // 导出后再次凑金额，同号 PDF 与 OFD 均被剔除
+            var candsAfter = MainForm.FilterMatchCandidates(new[] { invPdfA, invOfdA, invPdfB }, matchHist, out skipExp, out skipDup);
+            Eq(1, candsAfter.Count, "导出 XML 后凑金额剔除同号 PDF 与 OFD");
+            Eq(2, skipExp, "同号 PDF 与 OFD 均计为已导出");
+
+            // 导出后经 InputRouter 和 Organizer 均拦截同号 PDF/OFD
+            using (var router2 = new InputRouter(matchHist, get))
+            {
+                var rPdf = (await router2.RouteFiles(new[] { f1 })).Single();
+                Eq(GateState.Exported, rPdf.Gate, "InputRouter 门禁拦截已导出 XML 的同号 PDF");
+            }
+            var orgBlocked = Organizer.Organize(new[] { invPdfA }, Path.Combine(tmp, "arc_gate"), false, matchHist, "整理");
+            Eq(true, orgBlocked[0].Blocked && orgBlocked[0].Status.Contains("导出过"), "Organizer 拦截已导出 XML 的同号 PDF");
         }
         finally
         {
