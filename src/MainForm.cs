@@ -42,6 +42,9 @@ namespace PiaoMate
         ProgressBar bar;
         CancellationTokenSource scanCts;
         CancellationTokenSource importCts;
+        CancellationTokenSource updateCts;
+        readonly bool autoCheckUpdate;
+        bool checkingUpdate;
         // 根目录初始化扫描（与列表扫描、导入互不影响，使用独立的进度行）
         Label lblRootScan;
         ProgressBar rootScanBar;
@@ -51,14 +54,15 @@ namespace PiaoMate
         /// <summary>扫描到历史发票后是否导入整理（默认弹窗询问；测试时替换）。</summary>
         internal Func<RootScanResult, bool> ConfirmRootImport;
 
-        public MainForm() : this(Settings.Load(), InvoiceHistory.Default) { }
+        public MainForm() : this(Settings.Load(), InvoiceHistory.Default, true) { }
 
-        public MainForm(InvoiceHistory history) : this(Settings.Load(), history) { }
+        public MainForm(InvoiceHistory history) : this(Settings.Load(), history, true) { }
 
-        internal MainForm(Settings cfg, InvoiceHistory history)
+        internal MainForm(Settings cfg, InvoiceHistory history, bool autoCheckUpdate = false)
         {
             this.cfg = cfg ?? Settings.Load();
             this.history = history ?? InvoiceHistory.Default;
+            this.autoCheckUpdate = autoCheckUpdate;
             Text = "票小秘 v" + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3) + (Settings.IsInternalEdition ? "（内部版）" : "");
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -76,8 +80,9 @@ namespace PiaoMate
                 if (this.cfg.RootDir.Length > 0 || Directory.Exists(this.cfg.EffectiveInvoiceDir)) Scan();
                 else lblStatus.Text = "请先选择发票根目录。";
                 StartRootScan();
+                if (this.autoCheckUpdate) CheckForUpdatesAsync(false);
             };
-            FormClosing += (s, e) => { CancelRootScan(); if (scanCts != null) scanCts.Cancel(); if (importCts != null) importCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { this.cfg.WinW = ClientSize.Width; this.cfg.WinH = ClientSize.Height; } this.cfg.Save(); };
+            FormClosing += (s, e) => { CancelRootScan(); if (scanCts != null) scanCts.Cancel(); if (importCts != null) importCts.Cancel(); if (updateCts != null) updateCts.Cancel(); SaveFromUi(); if (WindowState == FormWindowState.Normal) { this.cfg.WinW = ClientSize.Width; this.cfg.WinH = ClientSize.Height; } this.cfg.Save(); };
         }
 
         protected override void Dispose(bool disposing)
@@ -94,6 +99,12 @@ namespace PiaoMate
                 importCts.Cancel();
                 importCts.Dispose();
                 importCts = null;
+            }
+            if (disposing && updateCts != null)
+            {
+                updateCts.Cancel();
+                updateCts.Dispose();
+                updateCts = null;
             }
             if (disposing) dirTip.Dispose();
             base.Dispose(disposing);
@@ -132,6 +143,9 @@ namespace PiaoMate
             var tbLog = new ToolStripButton("更新日志") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "查看各版本的改动记录" };
             tbLog.Click += (s, e) => ChangelogForm.ShowLog(this);
             tools.Items.Add(tbLog);
+            var tbUpdate = new ToolStripButton("检查更新") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "检查 GitHub 上是否发布了新版本" };
+            tbUpdate.Click += (s, e) => CheckForUpdatesAsync(true);
+            tools.Items.Add(tbUpdate);
             var tbDisclaimer = new ToolStripButton("免责声明") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "查看免责声明" };
             tbDisclaimer.Click += (s, e) => DisclaimerForm.Show(this, false);
             tools.Items.Add(tbDisclaimer);
@@ -792,6 +806,59 @@ namespace PiaoMate
             string msg = result.FormatPromptSummary() + "\n\n是否导入整理？\n"
                 + "导入会按 抬头_税号 复制到发票库，之后再询问是否回收原文件；选「否」不做任何文件操作。";
             return MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        // ---------- 自动检查更新 ----------
+        async void CheckForUpdatesAsync(bool manual)
+        {
+            if (checkingUpdate || IsDisposed) return;
+            checkingUpdate = true;
+            if (manual) lblStatus.Text = "正在检查 GitHub 新版本…";
+            var cts = updateCts = new CancellationTokenSource();
+            try
+            {
+                var info = await Updater.CheckLatestAsync(Updater.CurrentVersion, cts.Token);
+                if (IsDisposed || cts.IsCancellationRequested) return;
+                if (info == null)
+                {
+                    if (manual)
+                    {
+                        UpdateStatus();
+                        MessageBox.Show(this, "当前已是最新版本（v" + Updater.CurrentVersion.ToString(3) + "）。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    return;
+                }
+                if (manual) UpdateStatus();
+                using (var dlg = new UpdateForm(info, Updater.CurrentVersion))
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.StagedDir))
+                    {
+                        SaveFromUi();
+                        cfg.Save();
+                        Updater.LaunchApplyScript(dlg.StagedDir, dlg.WorkDir);
+                        Application.Exit();
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (manual && !IsDisposed)
+                {
+                    UpdateStatus();
+                    if (MessageBox.Show(this, "检查更新失败：" + ex.Message + "\n\n是否打开 GitHub 发布页手动查看？",
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                    {
+                        try { Process.Start(Updater.ReleasesPageUrl); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (updateCts == cts) updateCts = null;
+                cts.Dispose();
+                checkingUpdate = false;
+            }
         }
 
         // ---------- 扫描 ----------

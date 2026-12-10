@@ -131,9 +131,14 @@ namespace PiaoMate
             string all = string.Join("", ws.Select(w => w.T));
             double half = pageW / 2;
 
-            // 发票号码：20 位数字
-            var num = ws.FirstOrDefault(w => Regex.IsMatch(w.T, @"^\d{20}$"));
-            inv.Number = num.T ?? "";
+            // 发票号码：优先从「发票号码：」后提取（兼容标签与号码合并为同一词或跨词拆分），兜底匹配独立 20 位数字
+            var nm = Regex.Match(all, @"发票号码[：:\s]*(\d{8,20})");
+            if (nm.Success) inv.Number = nm.Groups[1].Value;
+            else
+            {
+                var num = ws.FirstOrDefault(w => Regex.IsMatch(w.T, @"^\d{20}$"));
+                inv.Number = num.T ?? "";
+            }
 
             var dm = DateRe.Match(all);
             if (!dm.Success) dm = DateRe2.Match(all);

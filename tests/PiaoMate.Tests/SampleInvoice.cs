@@ -36,7 +36,7 @@ class SampleInvoice
     static string cachedPath;
     static byte[] cachedFont;
 
-    public byte[] Build()
+    public byte[] Build(bool inlineNumber = false)
     {
         string fontPath = FontPath();
         if (fontPath == null) throw new InvalidOperationException("未找到中文字体");
@@ -50,7 +50,8 @@ class SampleInvoice
         string amt = Amount.ToString("F2", CultureInfo.InvariantCulture);
 
         T("电子发票（普通发票）", 210, 800, 14);
-        T("发票号码：", 400, 780, 8); T(Number, 450, 780, 8);
+        if (inlineNumber) T("发票号码：" + Number, 400, 780, 8);
+        else { T("发票号码：", 400, 780, 8); T(Number, 450, 780, 8); }
         T("开票日期：", 400, 768, 8); T(Date.ToString("yyyy年MM月dd日"), 450, 768, 8);
         // 购买方（左半页）/ 销售方（右半页）
         T("购", 20, 730, 8); T("销", 300, 730, 8);

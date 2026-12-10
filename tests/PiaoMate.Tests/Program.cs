@@ -58,6 +58,9 @@ static class T
         var b = InvoiceParser.Parse(f2);
         Eq(33.08m, b.Amount, "b.Amount"); Eq(B.BuyerTaxId, b.BuyerTaxId, "b.tax"); Eq(B.BuyerName, b.BuyerName, "b.buyer");
         Eq(new DateTime(2026, 11, 11), b.Date.Value, "b.date"); Eq(B.Item, b.Item, "b.item");
+        // 发票号码与「发票号码：」标签紧贴在同一词中时也应正确识别
+        var inlineInv = InvoiceParser.Parse(A.Build(inlineNumber: true), "inline.pdf");
+        Eq(true, inlineInv.Ok, "inlineNumber.Ok"); Eq(A.Number, inlineInv.Number, "inlineNumber.Number");
         LocalSampleCheck(root);
 
         // 异常输入
@@ -141,6 +144,7 @@ static class T
         InputRouterTests(repo, f1, f2).GetAwaiter().GetResult();
         MainImportAndRecycleTests(f1, f2).GetAwaiter().GetResult();
         XmlAndOfdTests(f1, f2).GetAwaiter().GetResult();
+        UpdaterTests().GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -1749,6 +1753,107 @@ static class T
             }
             var orgBlocked = Organizer.Organize(new[] { invPdfA }, Path.Combine(tmp, "arc_gate"), false, matchHist, "整理");
             Eq(true, orgBlocked[0].Blocked && orgBlocked[0].Status.Contains("导出过"), "Organizer 拦截已导出 XML 的同号 PDF");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    static async System.Threading.Tasks.Task UpdaterTests()
+    {
+        // 1. 版本解析与比较
+        Version v;
+        Eq(true, Updater.TryParseVersion("v1.2.2", out v) && v.ToString(3) == "1.2.2", "解析 v1.2.2");
+        Eq(true, Updater.TryParseVersion("2.0", out v) && v.ToString(3) == "2.0.0", "解析 2.0 补齐为 3 段");
+        Eq(false, Updater.TryParseVersion("not-a-version", out v), "非法版本号拒绝");
+        Eq(true, Updater.IsNewer(new Version(1, 2, 2), new Version(1, 2, 1)), "1.2.2 > 1.2.1");
+        Eq(false, Updater.IsNewer(new Version(1, 2, 1), new Version(1, 2, 1)), "同版本不更新");
+        Eq(false, Updater.IsNewer(new Version(1, 2, 0), new Version(1, 2, 1)), "旧版本不更新");
+
+        // 2. HTTPS 与受信任域名校验
+        Eq(true, Updater.IsTrustedUrl("https://github.com/gaosiming/PiaoMate/releases/download/v1.3.0/PiaoMate-v1.3.0.zip"), "允许 github.com");
+        Eq(true, Updater.IsTrustedUrl("https://objects.githubusercontent.com/some/asset.zip"), "允许 objects.githubusercontent.com");
+        Eq(false, Updater.IsTrustedUrl("http://github.com/gaosiming/PiaoMate/releases/download/v1.3.0/a.zip"), "拒绝 HTTP");
+        Eq(false, Updater.IsTrustedUrl("https://evilgithub.com/a.zip"), "拒绝后缀伪造域名");
+        Eq(false, Updater.IsTrustedUrl("https://github.com.evil.com/a.zip"), "拒绝前缀伪造域名");
+
+        // 3. GitHub Release JSON 解析与 CheckLatestAsync（离线模拟）
+        string releaseJson = @"{
+            ""tag_name"": ""v1.3.0"",
+            ""draft"": false,
+            ""prerelease"": false,
+            ""html_url"": ""https://github.com/gaosiming/PiaoMate/releases/tag/v1.3.0"",
+            ""body"": ""### 新增\n- 自动更新"",
+            ""assets"": [
+                { ""name"": ""other.zip"", ""size"": 123, ""browser_download_url"": ""https://github.com/gaosiming/PiaoMate/releases/download/v1.3.0/other.zip"" },
+                { ""name"": ""PiaoMate-v1.3.0.zip"", ""size"": 2500000, ""browser_download_url"": ""https://github.com/gaosiming/PiaoMate/releases/download/v1.3.0/PiaoMate-v1.3.0.zip"" }
+            ]
+        }";
+        var info = await Updater.CheckLatestAsync(new Version(1, 2, 1), System.Threading.CancellationToken.None,
+            (url, ct) => System.Threading.Tasks.Task.FromResult(releaseJson));
+        Eq(true, info != null, "检测到新版本 v1.3.0");
+        Eq("1.3.0", info.VersionText, "新版本号文本");
+        Eq("PiaoMate-v1.3.0.zip", info.AssetName, "优先匹配 PiaoMate-v<ver>.zip");
+        Eq(2500000L, info.AssetSize, "附件大小");
+
+        var same = await Updater.CheckLatestAsync(new Version(1, 3, 0), System.Threading.CancellationToken.None,
+            (url, ct) => System.Threading.Tasks.Task.FromResult(releaseJson));
+        Eq(true, same == null, "已是最新版时返回 null");
+
+        string draftJson = releaseJson.Replace("\"draft\": false", "\"draft\": true");
+        Eq(true, Updater.ParseReleaseJson(draftJson) == null, "草稿版本跳过");
+        string preJson = releaseJson.Replace("\"prerelease\": false", "\"prerelease\": true");
+        Eq(true, Updater.ParseReleaseJson(preJson) == null, "预发布版本跳过");
+        string evilJson = releaseJson.Replace("https://github.com/gaosiming/PiaoMate/releases/download/v1.3.0/", "https://evil.example.com/");
+        Eq(true, Updater.ParseReleaseJson(evilJson) == null, "非受信任下载域名跳过");
+
+        // 4. 下载解压白名单、Zip Slip 与 PE 魔数校验
+        string tmp = Path.Combine(Path.GetTempPath(), "pm_upd_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string fakeZip = Path.Combine(tmp, "fake.zip");
+            using (var zip = new System.IO.Compression.ZipArchive(File.Create(fakeZip), System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var pe = new byte[128]; pe[0] = (byte)'M'; pe[1] = (byte)'Z';
+                var eExe = zip.CreateEntry("PiaoMate-v1.3.0/PiaoMate.exe");
+                using (var s = eExe.Open()) s.Write(pe, 0, pe.Length);
+                var eDoc = zip.CreateEntry("PiaoMate-v1.3.0/更新日志.md");
+                using (var s = eDoc.Open()) { var b = System.Text.Encoding.UTF8.GetBytes("# log"); s.Write(b, 0, b.Length); }
+                var eCfg = zip.CreateEntry("PiaoMate-v1.3.0/PiaoMate.config");
+                using (var s = eCfg.Open()) { var b = System.Text.Encoding.UTF8.GetBytes("RootDir=hack"); s.Write(b, 0, b.Length); }
+                var eSlip = zip.CreateEntry("../../evil.dll");
+                using (var s = eSlip.Open()) { var b = System.Text.Encoding.UTF8.GetBytes("bad"); s.Write(b, 0, b.Length); }
+            }
+
+            string work = Path.Combine(tmp, "work");
+            int lastPct = -1;
+            var staged = await Updater.DownloadAndStageAsync(info, work,
+                new Progress<int>(p => lastPct = p), System.Threading.CancellationToken.None,
+                (url, dest, prog, ct) => { File.Copy(fakeZip, dest, true); if (prog != null) prog.Report(100); return System.Threading.Tasks.Task.CompletedTask; });
+            Eq(true, File.Exists(Path.Combine(staged, "PiaoMate.exe")), "提取 PiaoMate.exe");
+            Eq(true, File.Exists(Path.Combine(staged, "更新日志.md")), "提取随包文档更新日志.md");
+            Eq(false, File.Exists(Path.Combine(staged, "PiaoMate.config")), "绝不提取 PiaoMate.config");
+            Eq(false, File.Exists(Path.Combine(staged, "evil.dll")), "拦截路径穿越与非白名单文件");
+
+            // 损坏的 exe（非 MZ 魔数）必须报错
+            string badZip = Path.Combine(tmp, "bad.zip");
+            using (var zip = new System.IO.Compression.ZipArchive(File.Create(badZip), System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var eExe = zip.CreateEntry("PiaoMate.exe");
+                using (var s = eExe.Open()) { var b = System.Text.Encoding.UTF8.GetBytes("<html>not an exe</html>"); s.Write(b, 0, b.Length); }
+            }
+            bool threw = false;
+            try { Updater.ExtractPackage(badZip, Path.Combine(tmp, "bad_staged")); }
+            catch (InvalidOperationException) { threw = true; }
+            Eq(true, threw, "非 PE 文件校验失败并拒绝");
+
+            // 5. 自替换批处理脚本内容验证
+            string script = Updater.BuildUpdateScript(12345, staged, @"D:\发票2026\程序", "PiaoMate.exe", work);
+            Eq(true, script.Contains("chcp 65001") && script.Contains("PID=12345") && script.Contains("copy /Y \"%STAGED_EXE%\" \"%TARGET_EXE%\""), "更新脚本包含等待进程与替换逻辑");
+            Eq(true, script.Contains("start \"\" \"%TARGET_EXE%\""), "更新脚本包含重启新版本逻辑");
+            Eq(false, script.Contains("PiaoMate.config") || script.Contains("PiaoMate.history.tsv"), "更新脚本绝不覆盖用户配置与历史记录");
         }
         finally
         {
