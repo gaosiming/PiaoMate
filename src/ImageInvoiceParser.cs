@@ -438,10 +438,25 @@ namespace PiaoMate
                     var tryUser = engineType.GetMethod("TryCreateFromUserProfileLanguages", BindingFlags.Public | BindingFlags.Static);
                     if (tryUser != null)
                     {
-                        cachedOcrEngine = tryUser.Invoke(null, null);
-                        if (cachedOcrEngine != null) { error = null; return cachedOcrEngine; }
+                        var userEng = tryUser.Invoke(null, null);
+                        if (userEng != null)
+                        {
+                            string tag = "";
+                            try
+                            {
+                                var recLang = GetProp(userEng, "RecognizerLanguage");
+                                tag = (GetProp(recLang, "LanguageTag") as string) ?? "";
+                            }
+                            catch { }
+                            if (tag.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
+                            {
+                                cachedOcrEngine = userEng;
+                                error = null;
+                                return cachedOcrEngine;
+                            }
+                        }
                     }
-                    winOcrInitError = "系统未安装中文 OCR 语言包（请在 Windows 设置 -> 时间和语言 -> 语言 中安装中文包）";
+                    winOcrInitError = "系统未安装中文 OCR 语言包（请在 Windows 设置 -> 时间和语言 -> 语言 中安装简体中文）";
                 }
                 catch (Exception ex)
                 {
