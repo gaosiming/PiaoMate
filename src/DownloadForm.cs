@@ -22,7 +22,7 @@ namespace PiaoMate
             public string LocalPdf;
             public string OpenUrl = "";
             public ListViewItem Item;
-            public bool Removed, Running, NeedsBrowser;
+            public bool Removed, Running, NeedsBrowser, WeChatOnly;
             /// <summary>已整理的发票（Invoice.Path 指向整理后的文件）。</summary>
             public readonly List<OrganizeItem> Done = new List<OrganizeItem>();
         }
@@ -42,6 +42,7 @@ namespace PiaoMate
         {
             this.cfg = cfg;
             this.history = history ?? InvoiceHistory.Default;
+            downloader.BuyerNames = () => this.cfg.Companies.Select(c => c.Key);
             Text = "下载发票";
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -134,6 +135,7 @@ namespace PiaoMate
                 string res = DoneFiles(new[] { j }).FirstOrDefault();
                 if (res != null) { try { Process.Start(res); } catch { } }
                 else if (j.NeedsBrowser) OpenIssue(j);
+                else if (j.WeChatOnly) WeChatQrForm.ShowFor(this, new[] { j.OpenUrl });
                 else if (j.OpenUrl.Length > 0) OpenUrl(j.OpenUrl);
             };
             var menu = new ContextMenuStrip();
@@ -154,6 +156,12 @@ namespace PiaoMate
             };
             menu.Items.Add("在内置浏览器中开票", null, (s, e) => OpenIssueForSelected());
             menu.Items.Add("在浏览器打开链接", null, (s, e) => OpenSelectedUrl());
+            menu.Items.Add("显示二维码（用微信扫）", null, (s, e) =>
+            {
+                var urls = SelectedJobs().Where(j => j.OpenUrl.Length > 0).Select(j => j.OpenUrl).ToList();
+                if (urls.Count == 0) { MessageBox.Show(this, "所选行没有可生成二维码的链接。", Text); return; }
+                WeChatQrForm.ShowFor(this, urls);
+            });
             menu.Items.Add("删除所选", null, (s, e) => RemoveJobs(lv.SelectedItems.Cast<ListViewItem>()));
             menu.Items.Add("复制提示文字", null, (s, e) => { if (lv.SelectedItems.Count > 0) try { Clipboard.SetText(lv.SelectedItems[0].SubItems[2].Text); } catch { } });
             lv.ContextMenuStrip = menu;
@@ -427,6 +435,12 @@ namespace PiaoMate
                     SetRow(j, "需开票", "打开的是开票/下载页面，需要填写抬头等信息。已在内置浏览器中打开（也可双击此行），自动填写后请核对并提交，生成的发票会自动整理。", Color.DarkBlue);
                     // 队列中没有其他待处理项时自动打开，避免批量时弹出多个窗口
                     if (queue.Count == 0) BeginInvoke((Action)(() => OpenIssue(j)));
+                }
+                else if (o != null && j.OpenUrl.Length > 0 && o.Message.Contains(Downloader.NotFoundHint))
+                {
+                    j.WeChatOnly = true;
+                    SetRow(j, "需微信扫码", "网页打不开，这个二维码只能用微信扫码开票。已显示二维码（也可双击此行），请用手机微信扫码；开好后把发票文件拖入本窗口即可自动整理。", Color.DarkBlue);
+                    if (queue.Count == 0) BeginInvoke((Action)(() => WeChatQrForm.ShowFor(this, new[] { j.OpenUrl })));
                 }
                 else SetRow(j, "需手动下载", o != null ? o.Message : "未能下载", Color.DarkOrange);
                 return;

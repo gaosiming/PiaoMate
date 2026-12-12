@@ -137,6 +137,7 @@ static class T
         DownloadListUiTests(f1);
         DownloaderTests(f1).GetAwaiter().GetResult();
         NuonuoTests(f1).GetAwaiter().GetResult();
+        NuonuoOrderTests(f1).GetAwaiter().GetResult();
         BaiwangTests(f1).GetAwaiter().GetResult();
         ChangelogTests(repo);
         CompanyListTests();
@@ -542,7 +543,7 @@ static class T
             Eq(true, files.Count == 1 && files[0].StartsWith(cfg.ArchiveDir) && File.Exists(files[0]), "所在目录指向整理后文件");
             Eq(true, File.Exists(src), "导入的原文件保留");
             var menu = lv.ContextMenuStrip.Items.Cast<System.Windows.Forms.ToolStripItem>().Select(i => i.Text).ToList();
-            Eq(true, menu.Contains("打开所在目录并选中") && menu.Contains("复制文件地址"), "下载列表右键菜单");
+            Eq(true, menu.Contains("打开所在目录并选中") && menu.Contains("复制文件地址") && menu.Contains("显示二维码（用微信扫）"), "下载列表右键菜单");
             form.Close();
         }
         Directory.Delete(tmp, true);
@@ -600,6 +601,151 @@ static class T
             System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "text/html", Body = System.Text.Encoding.UTF8.GetBytes("<div id=app></div>") });
         o = await new Downloader(other, post).FromText("https://fp.unknown-platform.cn/s/abc", dir, none);
         Eq(true, !o.Ok && o.Message.Contains("fp.unknown-platform.cn") && o.Message.Contains("尚未专门适配"), "未适配平台提示");
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+    }
+
+    static IEnumerable<System.Windows.Forms.Control> AllControls(System.Windows.Forms.Control c)
+    {
+        foreach (System.Windows.Forms.Control x in c.Controls)
+        {
+            yield return x;
+            foreach (var y in AllControls(x)) yield return y;
+        }
+    }
+
+    /// <summary>诺诺网订单扫码开票页（k.do → scan-invoice/?paramList=QY_ORDER…）：按订单状态处理。数据为虚构样例，不联网。</summary>
+    static async System.Threading.Tasks.Task NuonuoOrderTests(string f1)
+    {
+        var none = System.Threading.CancellationToken.None;
+        const string shortUrl = "https://nnfp.jss.com.cn/invoice/scan/k.do?s=TEST01!!0123456789ABCDEF";
+        var page = new Uri("https://nnfp.jss.com.cn/scan-invoice/?paramList=QY_ORDER%21%21%21%21%21%21%21TEST01%21%210123456789ABCDEF");
+        Eq("QY_ORDER", NuonuoAdapter.OrderModel(page), "诺诺订单页开票模式");
+        Eq(true, SiteAdapter.Find(page) is NuonuoAdapter, "识别诺诺订单开票页");
+        Eq(null, SiteAdapter.Find(new Uri("https://nnfp.jss.com.cn/scan-invoice/?paramList=UNKNOWN!!x")), "未知开票模式不匹配");
+        Eq(null, SiteAdapter.Find(new Uri("https://evilnuonuo.com/scan-invoice/?paramList=QY_ORDER!!x")), "订单页拒绝伪造域名");
+
+        byte[] pdf = File.ReadAllBytes(f1);
+        string view = "", list = "";
+        var posts = new List<string>();
+        Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> get = (u, ct) =>
+        {
+            FetchResult r;
+            if (u.AbsoluteUri == new Uri(shortUrl).AbsoluteUri)
+                r = new FetchResult { FinalUri = page, ContentType = "text/html; charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes("<!doctype html><div id=app></div><script src=/scan-invoice/js/index.js></script>") };
+            else if (u.AbsoluteUri == "https://inv.jss.com.cn/fp2/ORDERTOKEN.pdf")
+                r = new FetchResult { FinalUri = u, ContentType = "application/pdf", Body = pdf };
+            else throw new Exception("404");
+            return System.Threading.Tasks.Task.FromResult(r);
+        };
+        const string template = "{\"status\":\"0000\",\"routeView\":\"INVOICE_TEMPLATE_VIEW\",\"data\":{\"invoiceSimpleVo\":{\"url\":\"https://inv.jss.com.cn/fp2/ORDERTOKEN.pdf\"}}}";
+        Func<Uri, IDictionary<string, string>, Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> post = (u, form, referer, ct) =>
+        {
+            string json;
+            if (u.AbsolutePath == "/scan2/QY/offline/index.do")
+            {
+                posts.Add("index|" + form["paramList"]);
+                json = "{\"status\":\"0000\",\"msg\":null,\"routeView\":\"" + view + "\",\"data\":{\"invoiceId\":\"INV0001\",\"saleTaxNum\":\"91110000MA00000001\"" + (list.Length > 0 ? ",\"list\":[" + list + "]" : "") + "}}";
+            }
+            else if (u.AbsolutePath == "/scan2/validateForGetIvcDetail.do")
+            {
+                posts.Add("valid|" + form["sid"] + "|" + form["buyerName"] + "|" + form["ifBuyerNameCheckPage"]);
+                json = form["buyerName"] == "示例科技有限公司" ? template : "{\"status\":\"9999\",\"msg\":\"发票抬头验证失败\",\"routeView\":null,\"data\":null}";
+            }
+            else throw new Exception("404");
+            return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/json;charset=utf-8", Body = System.Text.Encoding.UTF8.GetBytes(json) });
+        };
+        string dir = Path.Combine(Path.GetTempPath(), "fp_nno_" + Guid.NewGuid().ToString("N"));
+        Func<string[], Downloader> dl = names => new Downloader(get, post) { BuyerNames = () => names };
+
+        // 未开票：需要在浏览器中填写抬头提交（不代替用户提交）
+        view = "MAKE_INVOICE_VIEW";
+        var o = await dl(new[] { "示例科技有限公司" }).FromText(shortUrl, dir, none);
+        Eq(true, !o.Ok && o.NeedsBrowser && o.Message.Contains("填写抬头"), "诺诺订单页未开票转浏览器");
+        Eq("index|QY_ORDER!!!!!!!TEST01!!0123456789ABCDEF", posts.FirstOrDefault(), "诺诺订单查询接口与参数");
+        Eq(false, posts.Any(x => x.StartsWith("valid|")), "未开票时不调用其他接口");
+
+        // 要求验证抬头：依次用配置的公司抬头尝试
+        view = "VALID_BUYER_NAME_VIEW"; posts.Clear();
+        o = await dl(new[] { "另一家示例公司", "示例科技有限公司" }).FromText(shortUrl, dir, none);
+        Eq(1, o.Pdfs.Count, "诺诺订单页验证抬头后下载");
+        Eq("valid|INV0001|另一家示例公司|true;valid|INV0001|示例科技有限公司|true", string.Join(";", posts.Where(x => x.StartsWith("valid|"))), "依次尝试配置抬头");
+
+        posts.Clear();
+        o = await dl(new[] { "另一家示例公司" }).FromText(shortUrl, dir, none);
+        Eq(true, !o.Ok && o.NeedsBrowser && o.Message.Contains("均不匹配"), "配置抬头均不匹配时转浏览器");
+        o = await dl(new string[0]).FromText(shortUrl, dir, none);
+        Eq(true, !o.Ok && o.Message.Contains("未配置公司抬头"), "未配置抬头时的提示");
+
+        // 开票失败：显示平台原因与销售方电话，不引导去浏览器
+        view = "INVOICE_STATUS_VIEW";
+        list = "{\"saleName\":\"示例餐饮有限公司\",\"saleTaxNum\":\"91110000MA00000002\",\"invoiceStatus\":\"2\",\"invoiceStatusMsg\":\"开票失败\",\"failMsg\":\"销方开票服务暂不可用\",\"invoiceId\":\"INV0002\",\"buyerName\":\"示例科技有限公司\",\"salePhone\":\"010-00000000\"}";
+        o = await dl(new[] { "示例科技有限公司" }).FromText(shortUrl, dir, none);
+        Eq(true, !o.Ok && !o.NeedsBrowser && o.Message.Contains("销方开票服务暂不可用") && o.Message.Contains("010-00000000") && !o.Message.Contains("浏览器"), "诺诺订单开票失败提示");
+
+        // 正在开具
+        list = "{\"saleName\":\"示例餐饮有限公司\",\"invoiceStatus\":\"0\",\"invoiceStatusMsg\":\"开票中\",\"invoiceId\":\"INV0003\"}";
+        o = await dl(new[] { "示例科技有限公司" }).FromText(shortUrl, dir, none);
+        Eq(true, !o.Ok && !o.NeedsBrowser && o.Message.Contains("开票中") && o.Message.Contains("稍后"), "诺诺订单开具中提示");
+
+        // 已开具：按订单中的抬头取发票
+        list = "{\"saleName\":\"示例餐饮有限公司\",\"saleTaxNum\":\"91110000MA00000002\",\"invoiceStatus\":\"1\",\"invoiceStatusMsg\":\"开票成功\",\"invoiceId\":\"INV0004\",\"buyerName\":\"示例科技有限公司\"}";
+        posts.Clear();
+        o = await dl(new string[0]).FromText(shortUrl, dir, none);
+        Eq(1, o.Pdfs.Count, "诺诺订单已开具自动下载");
+        Eq("valid|INV0004|示例科技有限公司|false", posts.FirstOrDefault(x => x.StartsWith("valid|")), "已开具按订单抬头查看");
+
+        // 主窗口路由：未开票 → 内置浏览器（保留原短链），开票失败 → 不支持并给出原因
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_nnor_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        using (var router = new InputRouter(new InvoiceHistory(Path.Combine(tmp, "history.tsv")), get, post))
+        {
+            view = "MAKE_INVOICE_VIEW"; list = "";
+            var item = (await router.RouteText(shortUrl, none)).Single();
+            Eq(true, item.Kind == RouteKind.IssueInBrowser && item.Url == shortUrl, "订单开票页路由到内置浏览器");
+            view = "INVOICE_STATUS_VIEW";
+            list = "{\"saleName\":\"示例餐饮有限公司\",\"invoiceStatus\":\"2\",\"failMsg\":\"销方开票服务暂不可用\",\"invoiceId\":\"INV0002\"}";
+            item = (await router.RouteText(shortUrl, none)).Single();
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("销方开票服务暂不可用"), "订单开票失败路由为不支持并说明原因");
+        }
+
+        // 网址返回 404：提示改用微信扫码，不再引导去浏览器
+        Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> notFound = (u, ct) => { throw new Exception("服务器返回 404 Not Found"); };
+        o = await new Downloader(notFound, post).FromText("https://fp.example.com/order?ddh=1", dir, none);
+        Eq(true, !o.Ok && o.Message.Contains("微信扫码") && !o.Message.Contains("在浏览器打开"), "404 提示改用微信扫码");
+        using (var router = new InputRouter(new InvoiceHistory(Path.Combine(tmp, "history.tsv")), notFound, post))
+        {
+            var item = (await router.RouteText("https://fp.example.com/order?ddh=1", none)).Single();
+            Eq(true, item.Kind == RouteKind.Unsupported && item.Reason.Contains("微信扫码"), "主窗口 404 提示改用微信扫码");
+        }
+        using (var importer = new MainImporter(new Settings { RootDir = tmp }, new InvoiceHistory(Path.Combine(tmp, "history.tsv")), notFound, post))
+        {
+            var sum = await importer.ImportText("https://fp.example.com/order?ddh=1", none);
+            Eq("https://fp.example.com/order?ddh=1", string.Join("|", sum.WeChatOnlyUrls), "汇总中列出只能微信扫码的链接");
+            // 主要用法：拖入二维码图片文件
+            string png = Path.Combine(tmp, "微信小程序码.png");
+            using (var q = QrEncoder.Encode("https://fp.example.com/order?ddh=2")) q.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            sum = await importer.ImportFiles(new[] { png }, none);
+            Eq("https://fp.example.com/order?ddh=2", string.Join("|", sum.WeChatOnlyUrls), "拖入图片时列出只能微信扫码的链接");
+        }
+        using (var importer = new MainImporter(new Settings { RootDir = tmp }, new InvoiceHistory(Path.Combine(tmp, "history.tsv")), get, post))
+        {
+            view = "INVOICE_STATUS_VIEW";
+            var sum = await importer.ImportText(shortUrl, none);
+            Eq(0, sum.WeChatOnlyUrls.Count, "其他失败不算只能微信扫码");
+        }
+        // 复制到剪贴板的二维码能被重新识别出原网址
+        using (var b = QrEncoder.Encode(shortUrl)) Eq(shortUrl, QrDecoder.Decode(b).FirstOrDefault(), "生成的二维码可还原网址");
+        // 微信扫码窗口：直接显示二维码，最多显示 MaxCodes 个，扫出来就是原网址
+        var many = Enumerable.Range(1, WeChatQrForm.MaxCodes + 2).Select(i => "https://fp.example.com/order?ddh=" + i).ToList();
+        using (var f = WeChatQrForm.Create(many))
+        {
+            var pics = AllControls(f).OfType<System.Windows.Forms.PictureBox>().ToList();
+            Eq(WeChatQrForm.MaxCodes, pics.Count, "微信扫码窗口最多显示的二维码个数");
+            using (var b = new System.Drawing.Bitmap(pics[0].Image)) Eq(many[0], QrDecoder.Decode(b).FirstOrDefault(), "窗口中的二维码可扫出原网址");
+            Eq(true, AllControls(f).Any(c => c.Text.Contains("还有 2 个未显示")), "超出部分有提示");
+            Eq(WeChatQrForm.MaxCodes, AllControls(f).OfType<System.Windows.Forms.Button>().Count(b => b.Text == "复制二维码"), "每个二维码都有复制按钮");
+        }
+        Directory.Delete(tmp, true);
         if (Directory.Exists(dir)) Directory.Delete(dir, true);
     }
 
@@ -773,6 +919,19 @@ static class T
         using (var b = Qr("https://fp.example.com/s/AbC123", 300)) Eq("https://fp.example.com/s/AbC123", QrDecoder.Decode(b).FirstOrDefault(), "二维码识别");
         using (var b = Qr("https://fp.example.com/s/small", 120, 1500)) Eq("https://fp.example.com/s/small", QrDecoder.Decode(b).FirstOrDefault(), "截图中的小二维码");
         using (var b = new System.Drawing.Bitmap(200, 200)) Eq(0, QrDecoder.Decode(b).Count, "空白图无二维码");
+        // 手机对着屏幕拍：叠加每 4 像素一道的半透明网格模拟屏幕像素纹理，原尺寸识别失败，须缩小后识别（图片小于 1200 像素也要试）
+        using (var q = Qr("https://fp.example.com/scan-invoice/?paramList=QY_ORDER!!!!!!!TEST01!!0123456789ABCDEF", 600))
+        using (var b = new System.Drawing.Bitmap(q.Width, q.Height))
+        {
+            using (var g = System.Drawing.Graphics.FromImage(b))
+            using (var pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(120, 255, 255, 255), 1))
+            {
+                g.DrawImage(q, 0, 0, q.Width, q.Height);
+                for (int x = 0; x < b.Width; x += 4) g.DrawLine(pen, x, 0, x, b.Height);
+                for (int y = 0; y < b.Height; y += 4) g.DrawLine(pen, 0, y, b.Width, y);
+            }
+            Eq("https://fp.example.com/scan-invoice/?paramList=QY_ORDER!!!!!!!TEST01!!0123456789ABCDEF", QrDecoder.Decode(b).FirstOrDefault(), "带屏幕纹理的翻拍二维码");
+        }
 
         // 模拟网络：短链 → 跳转后的 H5 页面 → pdf 链接
         byte[] pdf = File.ReadAllBytes(f1);

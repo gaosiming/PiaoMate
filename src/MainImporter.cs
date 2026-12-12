@@ -15,6 +15,8 @@ namespace PiaoMate
         public string Source = "";
         public string Detail = "";
         public string Target = "";
+        /// <summary>网址类输入的原始链接（二维码中的网址）。</summary>
+        public string Url = "";
         public Invoice Invoice;
     }
 
@@ -39,6 +41,16 @@ namespace PiaoMate
         public readonly List<OrganizeItem> LocalOrganized = new List<OrganizeItem>();
 
         public bool HasAnyChange { get { return Imported.Count > 0; } }
+
+        /// <summary>网页打不开、通常只能用微信扫码（小程序）开票的链接。</summary>
+        public List<string> WeChatOnlyUrls
+        {
+            get
+            {
+                return Unsupported.Where(e => e.Url.Length > 0 && e.Detail.Contains(Downloader.NotFoundHint))
+                                  .Select(e => e.Url).Distinct().ToList();
+            }
+        }
         public bool HasIssues { get { return Blocked.Count > 0 || Failed.Count > 0 || Unsupported.Count > 0; } }
 
         public string FormatStatusLine(int recycledCount = 0)
@@ -129,6 +141,7 @@ namespace PiaoMate
             this.history = history ?? InvoiceHistory.Default;
             router = new InputRouter(this.history, fetch, post);
             downloader = new Downloader(fetch, post);
+            router.BuyerNames = downloader.BuyerNames = () => this.cfg.Companies.Select(c => c.Key);
         }
 
         public void Dispose()
@@ -199,7 +212,7 @@ namespace PiaoMate
                         break;
 
                     default:
-                        summary.Unsupported.Add(new ImportEntry { Source = item.Source, Detail = item.Reason });
+                        summary.Unsupported.Add(new ImportEntry { Source = item.Source, Detail = item.Reason, Url = item.Url });
                         break;
                 }
             }

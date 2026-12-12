@@ -514,8 +514,22 @@ namespace PiaoMate
                 MessageBox.Show(this, summary.FormatReport(recycled), Text, MessageBoxButtons.OK, icon);
             }
 
+            // 只能用微信扫码开票的：直接显示二维码让用户用手机扫
+            WeChatQrForm.ShowFor(this, summary.WeChatOnlyUrls);
+
             if (summary.BrowserItems.Count > 0)
                 OpenIssueBrowserItems(summary.BrowserItems);
+        }
+
+        /// <summary>把网址生成二维码图片放到剪贴板。</summary>
+        internal static bool CopyQrToClipboard(string url)
+        {
+            try
+            {
+                using (var bmp = QrEncoder.Encode(url)) Clipboard.SetImage(bmp);
+                return true;
+            }
+            catch { return false; }
         }
 
         bool ConfirmRecycle(IReadOnlyList<OrganizeItem> candidates, string where)

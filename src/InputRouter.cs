@@ -65,6 +65,9 @@ namespace PiaoMate
         readonly Func<Uri, IDictionary<string, string>, Uri, CancellationToken, Task<FetchResult>> post;
         readonly Downloader.HttpFetcher ownedHttp;
 
+        /// <summary>候选购买方抬头（配置的公司），开票平台要求验证抬头时使用；应与下载器的设置一致。</summary>
+        public Func<IEnumerable<string>> BuyerNames;
+
         public InputRouter(InvoiceHistory history = null,
                            Func<Uri, CancellationToken, Task<FetchResult>> fetch = null,
                            Func<Uri, IDictionary<string, string>, Uri, CancellationToken, Task<FetchResult>> post = null)
@@ -257,7 +260,11 @@ namespace PiaoMate
             FetchResult r;
             try { r = await fetch(uri, ct).ConfigureAwait(false); }
             // 请求超时也表现为 OperationCanceledException，只有调用方取消时才向外抛
-            catch (Exception ex) when (!ct.IsCancellationRequested) { return Unsupported("", "访问失败：" + Message(ex)); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                string err = Message(ex);
+                return Unsupported("", "访问失败：" + err + (Downloader.IsNotFound(err) ? "。" + Downloader.NotFoundHint : ""));
+            }
             if (r == null || r.Body == null) return Unsupported("", "访问失败：没有返回内容");
             Uri baseUri = r.FinalUri ?? uri;
 
@@ -282,7 +289,7 @@ namespace PiaoMate
             if (site != null)
             {
                 SiteResult sr;
-                try { sr = await site.Resolve(baseUri, new SiteContext { Post = post, Ct = ct }).ConfigureAwait(false); }
+                try { sr = await site.Resolve(baseUri, new SiteContext { Post = post, Ct = ct, BuyerNames = SiteContext.Names(BuyerNames) }).ConfigureAwait(false); }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     return new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = "【" + site.Name + "】解析开票平台数据失败：" + Message(ex) };

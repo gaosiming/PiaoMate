@@ -54,6 +54,9 @@ namespace PiaoMate
             this.post = post ?? ownedHttp.Post;
         }
 
+        /// <summary>候选购买方抬头（配置的公司），开票平台要求验证抬头时使用。</summary>
+        public Func<IEnumerable<string>> BuyerNames;
+
         public void Dispose()
         {
             if (ownedHttp != null) ownedHttp.Dispose();
@@ -130,9 +133,20 @@ namespace PiaoMate
             public int Fetches; public bool SawHtml, SawImageNoQr;
             /// <summary>命中的平台适配器名称及其结果说明。</summary>
             public string Site, SiteMessage = "", HtmlHost = "";
-            public bool SiteNeedsBrowser;
+            public bool SiteNeedsBrowser, SiteFinal;
             public readonly HashSet<string> Visited = new HashSet<string>();
             public readonly List<string> Errors = new List<string>();
+        }
+
+        /// <summary>
+        /// 网址返回 404：浏览器打开也一样打不开。常见于只登记为微信小程序入口的“普通链接二维码”——
+        /// 微信扫码会直接打开小程序，网页本身并不存在。
+        /// </summary>
+        public const string NotFoundHint = "开票方网页打不开，在浏览器中打开也一样。如果这是扫码开票的二维码，它通常只能用手机微信扫码（会打开小程序）开票，开好后把收到的发票文件拖入票小秘即可自动整理。";
+
+        internal static bool IsNotFound(string error)
+        {
+            return error != null && error.StartsWith("服务器返回 404", StringComparison.Ordinal);
         }
 
         static string FailMessage(State st)
@@ -140,10 +154,11 @@ namespace PiaoMate
             string m;
             if (st.Site != null)
                 return "【" + st.Site + "】" + st.SiteMessage.TrimEnd('。') + "。" +
-                       (st.SiteNeedsBrowser ? "可双击此行在内置浏览器中继续，或点「在浏览器打开」手动下载。" : "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。");
+                       (st.SiteFinal ? "" : st.SiteNeedsBrowser ? "可双击此行在内置浏览器中继续，或点「在浏览器打开」手动下载。" : "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。");
             if (st.SawImageNoQr) m = "链接是图片，但其中未识别到二维码。";
             else if (st.SawHtml) m = "未能在页面中自动找到发票下载地址（可能需要手动点击、输入验证码或在微信/支付宝中打开）。" +
                                      (st.HtmlHost.Length > 0 ? "该开票平台（" + st.HtmlHost + "）尚未专门适配，可把链接发给开发者适配。" : "");
+            else if (st.Errors.Count > 0 && IsNotFound(st.Errors[0])) return "访问失败：" + st.Errors[0].TrimEnd('。') + "。" + NotFoundHint;
             else if (st.Errors.Count > 0) m = "访问失败：" + st.Errors[0].TrimEnd('。') + "。";
             else m = "未能下载。";
             return m + "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。";
@@ -200,7 +215,7 @@ namespace PiaoMate
             {
                 st.Site = site.Name;
                 SiteResult sr;
-                try { sr = await site.Resolve(baseUri, new SiteContext { Post = post, Ct = st.Ct }); }
+                try { sr = await site.Resolve(baseUri, new SiteContext { Post = post, Ct = st.Ct, BuyerNames = SiteContext.Names(BuyerNames) }); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { st.SiteMessage = "解析开票平台数据失败：" + Unwrap(ex); st.SiteNeedsBrowser = true; return; }
                 int got = o.Pdfs.Count;
@@ -208,6 +223,7 @@ namespace PiaoMate
                 if (o.Pdfs.Count > got) return;
                 st.SiteMessage = sr.Message.Length > 0 ? sr.Message : "平台返回的发票地址无法下载";
                 st.SiteNeedsBrowser = sr.NeedsBrowser;
+                st.SiteFinal = sr.Final;
                 return;
             }
             string html = DecodeText(r.Body, r.ContentType);
@@ -438,8 +454,25 @@ namespace PiaoMate
     }
 
     /// <summary>二维码识别（ZXing）。对截图中较小/较大的二维码做缩放重试。</summary>
+    /// <summary>把网址重新生成二维码图片（供复制后粘贴到电脑版微信中识别）。</summary>
+    public static class QrEncoder
+    {
+        public static Bitmap Encode(string text, int size = 360)
+        {
+            var w = new ZXing.BarcodeWriter
+            {
+                Format = ZXing.BarcodeFormat.QR_CODE,
+                Options = new ZXing.QrCode.QrCodeEncodingOptions { Width = size, Height = size, Margin = 2, CharacterSet = "UTF-8" }
+            };
+            return w.Write(text ?? "");
+        }
+    }
+
     public static class QrDecoder
     {
+        /// <summary>缩小后最长边不足此值就不再缩小（再小码元会糊成一片）。</summary>
+        const int MinScaledSize = 300;
+
         public static List<string> Decode(Bitmap bmp)
         {
             var res = new List<string>();
@@ -453,10 +486,12 @@ namespace PiaoMate
                     PossibleFormats = new List<ZXing.BarcodeFormat> { ZXing.BarcodeFormat.QR_CODE }
                 }
             };
-            foreach (double scale in new[] { 1.0, 2.0, 0.5, 3.0 })
+            // 缩小（双三次插值）相当于平滑：手机对着屏幕拍的照片带有像素纹理/摩尔纹，原尺寸会干扰二值化，缩小后才能识别；
+            // 因此不论原图大小都先试缩小，只跳过缩小后过小的；放大（最近邻）用于截图中码元过小的二维码。
+            foreach (double scale in new[] { 1.0, 0.75, 0.5, 2.0, 3.0 })
             {
                 if (scale > 1 && Math.Max(bmp.Width, bmp.Height) * scale > 4000) continue;
-                if (scale < 1 && Math.Max(bmp.Width, bmp.Height) < 1200) continue;
+                if (scale < 1 && Math.Max(bmp.Width, bmp.Height) * scale < MinScaledSize) continue;
                 Bitmap b = scale == 1.0 ? bmp : Resize(bmp, scale);
                 try
                 {
