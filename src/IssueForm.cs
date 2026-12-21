@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -22,6 +23,7 @@ namespace PiaoMate
         readonly Settings cfg;
         readonly InvoiceHistory history;
         readonly string startUrl, archiveDir;
+        readonly bool downloadOnly;
         readonly Action<List<OrganizeItem>> onOrganized;
         readonly HashSet<string> seen = new HashSet<string>();
         readonly HashSet<string> fetchedLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -38,19 +40,20 @@ namespace PiaoMate
         public Action<CoreWebView2> OnReady;
         public int CapturedCount { get { return captured; } }
 
-        public IssueForm(Settings cfg, string url, string archiveDir, Action<List<OrganizeItem>> onOrganized)
-            : this(cfg, url, archiveDir, null, onOrganized) { }
+        public IssueForm(Settings cfg, string url, string archiveDir, Action<List<OrganizeItem>> onOrganized, bool downloadOnly = false)
+            : this(cfg, url, archiveDir, null, onOrganized, downloadOnly) { }
 
-        public IssueForm(Settings cfg, string url, string archiveDir, InvoiceHistory history, Action<List<OrganizeItem>> onOrganized)
+        public IssueForm(Settings cfg, string url, string archiveDir, InvoiceHistory history, Action<List<OrganizeItem>> onOrganized, bool downloadOnly = false)
         {
-            this.cfg = cfg; this.history = history ?? InvoiceHistory.Default; startUrl = url; this.archiveDir = archiveDir; this.onOrganized = onOrganized;
+            this.cfg = cfg; this.history = history ?? InvoiceHistory.Default; startUrl = url; this.archiveDir = archiveDir; this.onOrganized = onOrganized; this.downloadOnly = downloadOnly;
             tempDir = Path.Combine(cfg.StagingOrTemp("PiaoMate_issue"), Guid.NewGuid().ToString("N"));
-            Text = "扫码开票（内置浏览器）";
+            Text = downloadOnly ? "获取发票（内置浏览器）" : "扫码开票（内置浏览器）";
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei UI", 9f);
-            ClientSize = new Size(560, 860);
             var wa = Screen.PrimaryScreen.WorkingArea;
-            if (ClientSize.Height > wa.Height - 60) ClientSize = new Size(560, wa.Height - 60);
+            int initW = downloadOnly ? Math.Min(920, wa.Width - 60) : 560;
+            int initH = Math.Min(downloadOnly ? 780 : 860, wa.Height - 60);
+            ClientSize = new Size(Math.Max(420, initW), Math.Max(500, initH));
             MinimumSize = new Size(420, 500);
             StartPosition = FormStartPosition.CenterScreen;
             ShowIcon = false;
@@ -86,8 +89,9 @@ namespace PiaoMate
             txtEmail = new TextBox { Width = 190, Text = cfg.Email };
             var bRefill = new Button { Text = "重新填写", AutoSize = true };
             bRefill.Click += (s, e) => { SaveFields(); Refill(); };
-            chkAuto = new CheckBox { Text = "自动填写", Checked = true, AutoSize = true, Margin = new Padding(6, 6, 3, 3) };
+            chkAuto = new CheckBox { Text = "自动填写", Checked = !downloadOnly, AutoSize = true, Margin = new Padding(6, 6, 3, 3) };
             f1.Controls.AddRange(new Control[] { L("开票抬头："), cmbCompany, L("手机："), txtPhone, L("邮箱："), txtEmail, bRefill, chkAuto });
+            f1.Visible = !downloadOnly;
             root.Controls.Add(f1, 0, 0);
 
             var t2 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, AutoSize = true, Padding = new Padding(4, 0, 4, 0) };
@@ -107,8 +111,12 @@ namespace PiaoMate
 
             lblFill = new Label
             {
-                AutoSize = true, ForeColor = Color.FromArgb(0xB7, 0x1C, 0x1C), Margin = new Padding(6, 4, 6, 4),
-                Text = "已自动填写的输入框显示为黄色。请核对信息无误后，自己点击页面上红框标出的按钮提交开票（软件不会替你提交）。"
+                AutoSize = true,
+                ForeColor = downloadOnly ? Color.FromArgb(0x1F, 0x4E, 0x79) : Color.FromArgb(0xB7, 0x1C, 0x1C),
+                Margin = new Padding(6, 4, 6, 4),
+                Text = downloadOnly
+                    ? "这是发票验证或下载页面。请在页面中完成验证，或点击下载 PDF / OFD / XML 按钮，软件会自动捕获并按流程整理归档到发票库。"
+                    : "已自动填写的输入框显示为黄色。请核对信息无误后，自己点击页面上红框标出的按钮提交开票（软件不会替你提交）。"
             };
             root.Controls.Add(lblFill, 0, 2);
 
@@ -138,6 +146,7 @@ namespace PiaoMate
 
         void SaveFields()
         {
+            if (downloadOnly) return;
             cfg.Phone = txtPhone.Text.Trim(); cfg.Email = txtEmail.Text.Trim();
             var c = Company(); if (c.Value.Length > 0) cfg.IssueCompany = c.Value;
         }
@@ -182,15 +191,18 @@ namespace PiaoMate
             catch (Exception ex) { Fail("内置浏览器启动失败：" + ex.Message + "。可点「用系统浏览器打开」手动开票。"); return; }
 
             var core = web.CoreWebView2;
-            // 发票 H5 页面多为手机版
-            core.Settings.UserAgent = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+            // 开票 H5 页面多为手机版；发票交付下载页（如电子税务局）保留 WebView2 默认桌面 UA，避免与平台指纹不一致触发安全校验
+            if (!downloadOnly)
+                core.Settings.UserAgent = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
             core.Settings.AreDevToolsEnabled = false;
             core.NavigationStarting += (s, e) => { txtUrl.Text = e.Uri; lblStatus.Text = "正在加载…"; };
             core.NavigationCompleted += (s, e) =>
             {
                 txtUrl.Text = core.Source;
                 if (!e.IsSuccess) lblStatus.Text = "页面加载失败（" + e.WebErrorStatus + "）。";
-                else if (captured == 0) lblStatus.Text = "请核对自动填写的信息，确认无误后在页面上点击提交开票。";
+                else if (captured == 0) lblStatus.Text = downloadOnly
+                    ? "请在页面中点击下载 PDF / OFD / XML，捕获后会自动整理归档。"
+                    : "请核对自动填写的信息，确认无误后在页面上点击提交开票。";
                 RunFill();
                 if (e.IsSuccess) TryDecodeQrFromPage();
             };
@@ -236,7 +248,7 @@ namespace PiaoMate
             bool force = forceNext; forceNext = false;
             try
             {
-                if (chkAuto.Checked || force)
+                if (!downloadOnly && (chkAuto.Checked || force))
                 {
                     var c = Company();
                     string arg = Json(new[] { "name", c.Key, "tax", c.Value, "phone", txtPhone.Text.Trim(), "email", txtEmail.Text.Trim(), "force", force ? "1" : "" });
@@ -251,7 +263,7 @@ namespace PiaoMate
             catch { }
         }
 
-        // ---------- PDF 捕获 ----------
+        // ---------- 发票捕获（PDF / OFD / XML / 压缩包） ----------
         async void OnResponse(object sender, CoreWebView2WebResourceResponseReceivedEventArgs e)
         {
             try
@@ -259,8 +271,15 @@ namespace PiaoMate
                 string ct = "";
                 try { ct = e.Response.Headers.GetHeader("Content-Type") ?? ""; } catch { }
                 string uri = e.Request.Uri ?? "";
-                if (ct.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) < 0 && ct.IndexOf("octet-stream", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    !uri.Split('?')[0].EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) return;
+                string pathPart = uri.Split('?', '#')[0];
+                bool maybeInvoice = ct.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ct.IndexOf("ofd", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ct.IndexOf("xml", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ct.IndexOf("octet-stream", StringComparison.OrdinalIgnoreCase) >= 0
+                    || pathPart.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
+                    || pathPart.EndsWith(".ofd", StringComparison.OrdinalIgnoreCase)
+                    || pathPart.EndsWith(".xml", StringComparison.OrdinalIgnoreCase);
+                if (!maybeInvoice) return;
                 using (var st = await e.Response.GetContentAsync())
                 {
                     if (st == null) return;
@@ -274,7 +293,7 @@ namespace PiaoMate
                             ms.Write(buf, 0, n);
                             if (ms.Length > maxBytes) return;
                         }
-                        HandlePdf(ms.ToArray(), NameFromUri(uri));
+                        HandleInvoiceData(ms.ToArray(), NameFromUri(uri), ct, allowZip: false);
                     }
                 }
             }
@@ -290,14 +309,30 @@ namespace PiaoMate
             e.ResultFilePath = path;
             e.Handled = true; // 不弹出浏览器自带的下载提示
             var op = e.DownloadOperation;
+            lblStatus.ForeColor = SystemColors.WindowText;
             lblStatus.Text = "正在下载：" + name;
             op.StateChanged += (s, a) =>
             {
                 if (op.State == CoreWebView2DownloadState.Completed)
                 {
-                    try { HandlePdf(File.ReadAllBytes(path), name); } catch (Exception ex) { lblStatus.Text = "读取下载文件失败：" + ex.Message; }
+                    try
+                    {
+                        byte[] bytes = File.ReadAllBytes(path);
+                        int got = HandleInvoiceData(bytes, name, "", allowZip: true);
+                        if (got == 0)
+                        {
+                            lblStatus.ForeColor = Color.DarkOrange;
+                            lblStatus.Text = "已下载的文件不是可识别的发票（支持 PDF / OFD / XML）：" + name;
+                        }
+                    }
+                    catch (Exception ex) { lblStatus.ForeColor = Color.Firebrick; lblStatus.Text = "读取下载文件失败：" + ex.Message; }
+                    finally { try { if (File.Exists(path)) File.Delete(path); } catch { } }
                 }
-                else if (op.State == CoreWebView2DownloadState.Interrupted) lblStatus.Text = "下载中断：" + op.InterruptReason;
+                else if (op.State == CoreWebView2DownloadState.Interrupted)
+                {
+                    lblStatus.ForeColor = Color.Firebrick;
+                    lblStatus.Text = "下载中断：" + op.InterruptReason;
+                }
             };
         }
 
@@ -310,7 +345,7 @@ namespace PiaoMate
             {
                 int k = m.IndexOf('|', 6);
                 if (k < 0) return;
-                try { HandlePdf(Convert.FromBase64String(m.Substring(k + 1)), NameFromUri(m.Substring(6, k - 6))); } catch { }
+                try { HandleInvoiceData(Convert.FromBase64String(m.Substring(k + 1)), NameFromUri(m.Substring(6, k - 6)), "", allowZip: false); } catch { }
                 return;
             }
             if (m.StartsWith("FPQR|"))
@@ -359,34 +394,134 @@ namespace PiaoMate
             try
             {
                 string n = Organizer.Sanitize(Uri.UnescapeDataString(new Uri(uri).Segments.Last()));
-                return n.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? n : "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".pdf";
+                if (n.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ||
+                    n.EndsWith(".ofd", StringComparison.OrdinalIgnoreCase) ||
+                    n.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                    return n;
+                return "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
             }
-            catch { return "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".pdf"; }
+            catch { return "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"); }
         }
 
-        /// <summary>保存 PDF → 识别 → 整理。同一文件只处理一次。</summary>
-        void HandlePdf(byte[] data, string name)
+        internal class CapturedInvoicePayload
         {
-            if (!Downloader.IsPdf(data)) return;
+            public string FileName;
+            public string Ext;
+            public byte[] Data;
+        }
+
+        /// <summary>
+        /// 从捕获的字节流中识别可归档的发票文件（PDF / OFD / 数电 XML）；
+        /// 若来自用户下载的 ZIP 压缩包（allowZip=true），自动提取其中的发票文件（优先保留 PDF，其次 OFD/XML，最多 10 个）。
+        /// </summary>
+        internal static List<CapturedInvoicePayload> ExtractInvoicePayloads(byte[] data, string name, string contentType = "", bool allowZip = false)
+        {
+            var list = new List<CapturedInvoicePayload>();
+            if (data == null || data.Length == 0) return list;
+            string ext = Downloader.DetectInvoiceExt(new FetchResult { Body = data, ContentType = contentType ?? "", FileName = name ?? "" }, null);
+            if (ext != null)
+            {
+                list.Add(new CapturedInvoicePayload { FileName = EnsureExt(name, ext), Ext = ext, Data = data });
+                return list;
+            }
+            if (!allowZip || data.Length < 4 || data[0] != 'P' || data[1] != 'K' || data[2] != 0x03 || data[3] != 0x04)
+                return list;
+
+            const long maxEntryBytes = 40L * 1024 * 1024;
+            try
+            {
+                using (var ms = new MemoryStream(data, false))
+                using (var zip = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    foreach (var entry in zip.Entries.OrderBy(e => EntryPriority(e.Name)))
+                    {
+                        if (list.Count >= 10) break;
+                        if (entry.Length <= 0 || entry.Length > maxEntryBytes) continue;
+                        string entryName = Organizer.Sanitize(Path.GetFileName(entry.Name));
+                        if (!XmlInvoiceParser.IsInvoicePath(entryName)) continue;
+                        using (var es = entry.Open())
+                        using (var buf = new MemoryStream())
+                        {
+                            var tmp = new byte[81920];
+                            int n;
+                            while ((n = es.Read(tmp, 0, tmp.Length)) > 0)
+                            {
+                                buf.Write(tmp, 0, n);
+                                if (buf.Length > maxEntryBytes) { buf.SetLength(0); break; }
+                            }
+                            if (buf.Length == 0) continue;
+                            byte[] itemData = buf.ToArray();
+                            string itemExt = Downloader.DetectInvoiceExt(new FetchResult { Body = itemData, FileName = entryName }, null);
+                            if (itemExt != null)
+                                list.Add(new CapturedInvoicePayload { FileName = EnsureExt(entryName, itemExt), Ext = itemExt, Data = itemData });
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        static int EntryPriority(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return 9;
+            if (name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (name.EndsWith(".ofd", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) return 2;
+            return 5;
+        }
+
+        static string EnsureExt(string name, string ext)
+        {
+            string clean = Organizer.Sanitize(name);
+            if (clean.Length == 0) clean = "发票_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            return clean.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? clean : Path.GetFileNameWithoutExtension(clean) + ext;
+        }
+
+        /// <summary>保存捕获的发票文件（PDF / OFD / XML）→ 识别与合规校验 → 整理归档。同一内容只处理一次。</summary>
+        int HandleInvoiceData(byte[] data, string name, string contentType, bool allowZip)
+        {
+            var payloads = ExtractInvoicePayloads(data, name, contentType, allowZip);
+            int handled = 0;
+            foreach (var p in payloads)
+            {
+                handled++;
+                SaveAndOrganizePayload(p);
+            }
+            return handled;
+        }
+
+        void SaveAndOrganizePayload(CapturedInvoicePayload payload)
+        {
             string h;
-            using (var sha = System.Security.Cryptography.SHA256.Create()) h = BitConverter.ToString(sha.ComputeHash(data));
+            using (var sha = System.Security.Cryptography.SHA256.Create()) h = BitConverter.ToString(sha.ComputeHash(payload.Data));
             if (!seen.Add(h)) return;
             Directory.CreateDirectory(tempDir);
-            string file = Path.Combine(tempDir, Guid.NewGuid().ToString("N").Substring(0, 8) + "_" + name);
-            File.WriteAllBytes(file, data);
+            string file = Path.Combine(tempDir, Guid.NewGuid().ToString("N").Substring(0, 8) + "_" + payload.FileName);
+            File.WriteAllBytes(file, payload.Data);
             List<OrganizeItem> res;
             try
             {
-                res = Organizer.Organize(new[] { InvoiceParser.Parse(file) }, archiveDir, includeUnknown: true, history: history, historyNote: "扫码开票");
+                var inv = InvoiceParser.Parse(file);
+                string reject = InvoiceParser.ValidateForImport(inv, cfg.Companies);
+                if (reject.Length > 0)
+                {
+                    var blockedItem = new OrganizeItem { Source = file, Invoice = inv, Blocked = true, Status = reject };
+                    lblStatus.ForeColor = Color.Firebrick;
+                    lblStatus.Text = reject;
+                    if (onOrganized != null) onOrganized(new List<OrganizeItem> { blockedItem });
+                    return;
+                }
+                res = Organizer.Organize(new[] { inv }, archiveDir, includeUnknown: true, history: history, historyNote: downloadOnly ? "浏览器下载" : "扫码开票");
                 Organizer.WriteIndex(res, DateTime.Now);
             }
-            catch (Exception ex) { lblStatus.Text = "整理失败：" + ex.Message; return; }
+            catch (Exception ex) { lblStatus.ForeColor = Color.Firebrick; lblStatus.Text = "整理失败：" + ex.Message; return; }
             finally { try { File.Delete(file); } catch { } }
             captured++;
             var r = res[0];
             lblStatus.ForeColor = r.Verified ? Color.DarkGreen : Color.Firebrick;
             lblStatus.Text = r.Verified
-                ? (r.Invoice.Ok ? "已获取发票并整理：" : "已获取 PDF（未识别为发票，放入 " + Organizer.UnknownFolder + "）：") + Path.GetFileName(r.Target)
+                ? (r.Invoice.Ok ? "已获取发票并整理：" : "已获取文件（未识别为发票，放入 " + Organizer.UnknownFolder + "）：") + Path.GetFileName(r.Target)
                 : (r.Blocked ? r.Status : "保存失败：" + r.Status);
             if (onOrganized != null) onOrganized(res);
         }
@@ -489,8 +624,8 @@ window.chrome.webview.postMessage('FPQR|'+d.substring(i+1));
 }catch(e){}
 })()";
 
-        /// <summary>收集页面中指向 PDF 的链接（换行分隔）。</summary>
-        public const string LinkScript = @"(function(){var s={};[].forEach.call(document.querySelectorAll('a[href],iframe[src],embed[src],object[data]'),function(e){var u=e.href||e.src||e.data;if(u&&/^https?:/i.test(u)&&/\.pdf(\?|#|$)|[?&](type|format|filetype|fileType)=pdf|downloadpdf|pdfurl|pdf_url/i.test(u))s[u]=1;});return Object.keys(s).join('\n');})()";
+        /// <summary>收集页面中指向发票文件（PDF / OFD / XML）的链接（换行分隔）。</summary>
+        public const string LinkScript = @"(function(){var s={};[].forEach.call(document.querySelectorAll('a[href],iframe[src],embed[src],object[data]'),function(e){var u=e.href||e.src||e.data;if(u&&/^https?:/i.test(u)&&/\.(pdf|ofd|xml)(\?|#|$)|[?&](type|format|filetype|fileType)=(pdf|ofd|xml)\b|downloadpdf|pdfurl|pdf_url/i.test(u))s[u]=1;});return Object.keys(s).join('\n');})()";
 
         /// <summary>在页面内（带 Cookie）下载链接，通过 postMessage 回传 Base64。</summary>
         public const string FetchScript = @"(function(u){fetch(u,{credentials:'include'}).then(function(r){return r.arrayBuffer();}).then(function(a){var b=new Uint8Array(a),s='';for(var i=0;i<b.length;i+=32768)s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));window.chrome.webview.postMessage('FPPDF|'+u+'|'+btoa(s));}).catch(function(){});})";

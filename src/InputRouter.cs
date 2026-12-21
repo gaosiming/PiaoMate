@@ -36,6 +36,12 @@ namespace PiaoMate
         public string Path = "";
         public string Url = "";
         public string Reason = "";
+        /// <summary>在内置浏览器中打开时仅用于输入验证码或获取已开具发票（无需选择开票抬头、不自动填表）。</summary>
+        public bool BrowserDownloadOnly;
+        /// <summary>路由阶段已向开票平台解析出的发票下载地址（供 <see cref="MainImporter"/> 复用，避免重复请求平台接口）。</summary>
+        public List<Uri> ResolvedFiles;
+        /// <summary>当复用 <see cref="ResolvedFiles"/> 下载失败时，是否仍可退回内置浏览器继续。</summary>
+        public bool ResolvedNeedsBrowser;
         /// <summary>解析出的发票：本地 PDF，或路由时已取到内容的 PDF 直链（此时 Invoice.Path 为空）。其余为 null。</summary>
         public Invoice Invoice;
         public GateState Gate;
@@ -263,6 +269,18 @@ namespace PiaoMate
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 string err = Message(ex);
+                if (Downloader.IsBrowserChallengeError(err))
+                {
+                    bool taxDelivery = Downloader.IsTaxBureauDeliveryUrl(uri);
+                    return new RouteItem
+                    {
+                        Kind = RouteKind.IssueInBrowser,
+                        BrowserDownloadOnly = taxDelivery,
+                        Reason = taxDelivery
+                            ? "电子税务局数电发票交付页需在内置浏览器中打开以通过安全校验，下载后自动整理归档"
+                            : "网站启用了浏览器安全校验（412），需在内置浏览器中打开获取发票"
+                    };
+                }
                 return Unsupported("", "访问失败：" + err + (Downloader.IsNotFound(err) ? "。" + Downloader.NotFoundHint : ""));
             }
             if (r == null || r.Body == null) return Unsupported("", "访问失败：没有返回内容");
@@ -295,9 +313,18 @@ namespace PiaoMate
                     return new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = "【" + site.Name + "】解析开票平台数据失败：" + Message(ex) };
                 }
                 // 部分平台给出下载地址的同时也标记 NeedsBrowser（下载失败时的退路），有地址就先下载
-                if (sr.Files.Count > 0) return new RouteItem { Kind = RouteKind.DownloadUrl };
+                if (sr.Files.Count > 0)
+                    return new RouteItem
+                    {
+                        Kind = RouteKind.DownloadUrl,
+                        ResolvedFiles = sr.Files.ToList(),
+                        ResolvedNeedsBrowser = sr.NeedsBrowser,
+                        BrowserDownloadOnly = sr.DownloadOnly
+                    };
                 string reason = "【" + site.Name + "】" + (sr.Message.Length > 0 ? sr.Message : "未取得 PDF 地址");
-                return sr.NeedsBrowser ? new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = reason } : Unsupported("", reason);
+                return sr.NeedsBrowser
+                    ? new RouteItem { Kind = RouteKind.IssueInBrowser, BrowserDownloadOnly = sr.DownloadOnly, Reason = reason }
+                    : Unsupported("", reason);
             }
 
             var candidates = Downloader.ExtractCandidates(Downloader.DecodeText(r.Body, r.ContentType), baseUri)
@@ -313,6 +340,13 @@ namespace PiaoMate
             }
             // 浏览器从原网址打开即可，跳转由它自己完成
             if (browser != null) { browser.Url = ""; return browser; }
+            if (Downloader.IsTaxBureauDeliveryUrl(baseUri) || Downloader.IsTaxBureauDeliveryUrl(uri))
+                return new RouteItem
+                {
+                    Kind = RouteKind.IssueInBrowser,
+                    BrowserDownloadOnly = true,
+                    Reason = "电子税务局数电发票交付页需在内置浏览器中打开，下载后自动整理归档"
+                };
             return new RouteItem { Kind = RouteKind.IssueInBrowser, Reason = "网页中没有发票下载地址，可能是开票申请页" };
         }
 

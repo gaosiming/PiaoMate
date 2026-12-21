@@ -28,8 +28,10 @@ namespace PiaoMate
         /// <summary>无法自动下载时，供用户在浏览器中手动打开的链接。</summary>
         public string OpenUrl = "";
         public bool Ok { get { return Pdfs.Count > 0; } }
-        /// <summary>链接打开的是网页但未找到 PDF（多为需要填写抬头等信息的扫码开票页），可在内置浏览器中继续。</summary>
+        /// <summary>链接打开的是网页但未找到 PDF（多为需要填写抬头等信息的扫码开票页，或需浏览器校验的交付页），可在内置浏览器中继续。</summary>
         public bool NeedsBrowser;
+        /// <summary>内置浏览器仅用于查看/下载已开具发票（如电子税务局数电票交付页），无需选择开票抬头、不自动填表。</summary>
+        public bool BrowserDownloadOnly;
     }
 
     /// <summary>
@@ -103,7 +105,34 @@ namespace PiaoMate
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { st.Errors.Add(ex.Message); }
             }
-            if (!o.Ok) { o.Message = FailMessage(st); o.NeedsBrowser = st.Site != null ? st.SiteNeedsBrowser : st.SawHtml; }
+            if (!o.Ok)
+            {
+                o.Message = FailMessage(st);
+                o.NeedsBrowser = st.Site != null ? st.SiteNeedsBrowser : (st.SawHtml || st.SawBrowserChallenge);
+                o.BrowserDownloadOnly = o.NeedsBrowser && ((st.Site != null && st.SiteDownloadOnly) || IsTaxBureauDeliveryUrl(o.OpenUrl) || IsTaxBureauDeliveryUrl(st.ChallengeUri));
+            }
+            else o.Message = "已下载 " + o.Pdfs.Count + " 个发票文件";
+            return o;
+        }
+
+        /// <summary>直接下载已由路由阶段解析出的发票地址，避免重复请求开票平台接口。</summary>
+        public async Task<DownloadOutcome> FromUrls(IEnumerable<Uri> urls, string openUrl, string saveDir, CancellationToken ct)
+        {
+            var o = new DownloadOutcome { OpenUrl = openUrl ?? "" };
+            var st = new State { SaveDir = saveDir, Ct = ct };
+            foreach (var uri in (urls ?? Enumerable.Empty<Uri>()).Where(u => u != null))
+            {
+                if (o.OpenUrl.Length == 0) o.OpenUrl = uri.AbsoluteUri;
+                try { await Visit(uri, 0, st, o, true); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { st.Errors.Add(ex.Message); }
+            }
+            if (!o.Ok)
+            {
+                o.Message = FailMessage(st);
+                o.NeedsBrowser = st.Site != null ? st.SiteNeedsBrowser : (st.SawHtml || st.SawBrowserChallenge);
+                o.BrowserDownloadOnly = o.NeedsBrowser && ((st.Site != null && st.SiteDownloadOnly) || IsTaxBureauDeliveryUrl(o.OpenUrl) || IsTaxBureauDeliveryUrl(st.ChallengeUri));
+            }
             else o.Message = "已下载 " + o.Pdfs.Count + " 个发票文件";
             return o;
         }
@@ -120,7 +149,11 @@ namespace PiaoMate
                 var r = await FromText(c, saveDir, ct);
                 o.Pdfs.AddRange(r.Pdfs);
                 if (o.OpenUrl.Length == 0 || (r.NeedsBrowser && !o.NeedsBrowser)) o.OpenUrl = r.OpenUrl;
-                if (r.NeedsBrowser) o.NeedsBrowser = true;
+                if (r.NeedsBrowser)
+                {
+                    if (!o.NeedsBrowser) { o.NeedsBrowser = true; o.BrowserDownloadOnly = r.BrowserDownloadOnly; }
+                    else if (!r.BrowserDownloadOnly) o.BrowserDownloadOnly = false;
+                }
                 if (!r.Ok) msgs.Add(r.Message);
             }
             o.Message = o.Ok ? "已下载 " + o.Pdfs.Count + " 个发票文件" : string.Join("；", msgs.Distinct());
@@ -130,10 +163,11 @@ namespace PiaoMate
         class State
         {
             public string SaveDir; public CancellationToken Ct;
-            public int Fetches; public bool SawHtml, SawImageNoQr;
+            public int Fetches; public bool SawHtml, SawImageNoQr, SawBrowserChallenge;
+            public Uri ChallengeUri;
             /// <summary>命中的平台适配器名称及其结果说明。</summary>
             public string Site, SiteMessage = "", HtmlHost = "";
-            public bool SiteNeedsBrowser, SiteFinal;
+            public bool SiteNeedsBrowser, SiteFinal, SiteDownloadOnly;
             public readonly HashSet<string> Visited = new HashSet<string>();
             public readonly List<string> Errors = new List<string>();
         }
@@ -149,12 +183,40 @@ namespace PiaoMate
             return error != null && error.StartsWith("服务器返回 404", StringComparison.Ordinal);
         }
 
+        /// <summary>服务端返回 412（常见于电子税务局等站点的动态 JS 浏览器安全校验），需交由真实浏览器打开。</summary>
+        internal static bool IsBrowserChallengeError(string error)
+        {
+            return error != null && error.StartsWith("服务器返回 412", StringComparison.Ordinal);
+        }
+
+        /// <summary>是否为全国统一规范电子税务局数电发票交付页链接（如 dppt.&lt;省市&gt;.chinatax.gov.cn:8443/v/…）。</summary>
+        public static bool IsTaxBureauDeliveryUrl(Uri uri)
+        {
+            if (uri == null) return false;
+            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
+            if (!SiteAdapter.HostMatches(uri.Host, "chinatax.gov.cn")) return false;
+            return uri.Host.StartsWith("dppt.", StringComparison.OrdinalIgnoreCase)
+                || uri.AbsolutePath.StartsWith("/v/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsTaxBureauDeliveryUrl(string url)
+        {
+            Uri uri;
+            return !string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri) && IsTaxBureauDeliveryUrl(uri);
+        }
+
         static string FailMessage(State st)
         {
             string m;
             if (st.Site != null)
                 return "【" + st.Site + "】" + st.SiteMessage.TrimEnd('。') + "。" +
                        (st.SiteFinal ? "" : st.SiteNeedsBrowser ? "可双击此行在内置浏览器中继续，或点「在浏览器打开」手动下载。" : "请点「在浏览器打开」手动下载，下载后把发票文件拖入本窗口即可自动整理。");
+            if (st.SawBrowserChallenge)
+            {
+                return IsTaxBureauDeliveryUrl(st.ChallengeUri)
+                    ? "这是电子税务局数电发票交付页，需在内置浏览器中打开以通过安全校验；页面加载后点击下载 PDF/OFD/XML 即可自动整理归档。"
+                    : "该网站启用了浏览器安全校验（412），无法后台直接抓取，请在内置浏览器中打开获取发票。";
+            }
             if (st.SawImageNoQr) m = "链接是图片，但其中未识别到二维码。";
             else if (st.SawHtml) m = "未能在页面中自动找到发票下载地址（可能需要手动点击、输入验证码或在微信/支付宝中打开）。" +
                                      (st.HtmlHost.Length > 0 ? "该开票平台（" + st.HtmlHost + "）尚未专门适配，可把链接发给开发者适配。" : "");
@@ -174,7 +236,13 @@ namespace PiaoMate
             FetchResult r;
             try { r = await fetch(uri, st.Ct); }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { st.Errors.Add(Unwrap(ex)); return; }
+            catch (Exception ex)
+            {
+                string err = Unwrap(ex);
+                if (IsBrowserChallengeError(err)) { st.SawBrowserChallenge = true; if (st.ChallengeUri == null) st.ChallengeUri = uri; }
+                st.Errors.Add(err);
+                return;
+            }
             if (r == null || r.Body == null) return;
             if (r.FinalUri != null) st.Visited.Add(r.FinalUri.AbsoluteUri);
             Uri baseUri = r.FinalUri ?? uri;
@@ -224,6 +292,7 @@ namespace PiaoMate
                 st.SiteMessage = sr.Message.Length > 0 ? sr.Message : "平台返回的发票地址无法下载";
                 st.SiteNeedsBrowser = sr.NeedsBrowser;
                 st.SiteFinal = sr.Final;
+                st.SiteDownloadOnly = sr.DownloadOnly;
                 return;
             }
             string html = DecodeText(r.Body, r.ContentType);
@@ -245,6 +314,8 @@ namespace PiaoMate
         public static bool IsPdf(byte[] b)
         {
             if (b == null || b.Length < 5) return false;
+            // ZIP/OFD 容器（PK\x03\x04）若未压缩存了 PDF，前 1024 字节内可能出现 "%PDF-"，不能误判为 PDF
+            if (b[0] == 'P' && b[1] == 'K' && b[2] == 0x03 && b[3] == 0x04) return false;
             int lim = Math.Min(b.Length - 4, 1024);
             for (int i = 0; i < lim; i++)
                 if (b[i] == '%' && b[i + 1] == 'P' && b[i + 2] == 'D' && b[i + 3] == 'F' && b[i + 4] == '-') return true;
@@ -385,7 +456,7 @@ namespace PiaoMate
                 for (int i = 0; ; i++)
                 {
                     try { return await FetchOnce(uri, Agents[i], ct).ConfigureAwait(false); }
-                    catch (HttpStatusException ex) when (i + 1 < Agents.Length && ex.Code >= 400 && ex.Code < 500 && ex.Code != 404) { }
+                    catch (HttpStatusException ex) when (i + 1 < Agents.Length && ex.Code >= 400 && ex.Code < 500 && ex.Code != 404 && ex.Code != 412) { }
                 }
             }
 

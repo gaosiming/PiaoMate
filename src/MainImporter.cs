@@ -20,12 +20,14 @@ namespace PiaoMate
         public Invoice Invoice;
     }
 
-    /// <summary>需要在内置浏览器中打开的开票页项。</summary>
+    /// <summary>需要在内置浏览器中打开的开票/获取发票页项。</summary>
     public class BrowserEntry
     {
         public string Source = "";
         public string Url = "";
         public string Reason = "";
+        /// <summary>仅用于获取/下载已开具发票（如电子税务局交付页），打开内置浏览器时无需选择开票抬头、不自动填表。</summary>
+        public bool DownloadOnly;
     }
 
     /// <summary>主窗口统一导入的汇总结果。</summary>
@@ -51,6 +53,25 @@ namespace PiaoMate
                                   .Select(e => e.Url).Distinct().ToList();
             }
         }
+        /// <summary>无法自动下载/处理的 HTTP(S) 链接（不含只能微信扫码的 404 链接及已在 <see cref="BrowserItems"/> 中的项），供用户选择用内置浏览器人工操作并自动捕获导入。</summary>
+        public List<BrowserEntry> ManualBrowserItems
+        {
+            get
+            {
+                var existing = new HashSet<string>(BrowserItems.Select(b => b.Url), StringComparer.OrdinalIgnoreCase);
+                var wechat = new HashSet<string>(WeChatOnlyUrls, StringComparer.OrdinalIgnoreCase);
+                var res = new List<BrowserEntry>();
+                foreach (var e in Failed.Concat(Unsupported))
+                {
+                    if (string.IsNullOrWhiteSpace(e.Url)) continue;
+                    if (!e.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                        !e.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (wechat.Contains(e.Url) || !existing.Add(e.Url)) continue;
+                    res.Add(new BrowserEntry { Source = e.Source, Url = e.Url, Reason = e.Detail, DownloadOnly = true });
+                }
+                return res;
+            }
+        }
         public bool HasIssues { get { return Blocked.Count > 0 || Failed.Count > 0 || Unsupported.Count > 0; } }
 
         public string FormatStatusLine(int recycledCount = 0)
@@ -59,7 +80,11 @@ namespace PiaoMate
             if (Imported.Count > 0) parts.Add("已导入 " + Imported.Count + " 张");
             if (recycledCount > 0) parts.Add("原文件移入回收站 " + recycledCount + " 个");
             if (Blocked.Count > 0) parts.Add("门禁拦截 " + Blocked.Count + " 项");
-            if (BrowserItems.Count > 0) parts.Add("需内置浏览器开票 " + BrowserItems.Count + " 项");
+            if (BrowserItems.Count > 0)
+            {
+                bool allDl = BrowserItems.All(b => b.DownloadOnly);
+                parts.Add((allDl ? "需内置浏览器获取 " : "需内置浏览器开票 ") + BrowserItems.Count + " 项");
+            }
             if (Skipped.Count > 0) parts.Add("跳过 " + Skipped.Count + " 项");
             int bad = Failed.Count + Unsupported.Count;
             if (bad > 0) parts.Add("失败/不支持 " + bad + " 项");
@@ -72,7 +97,8 @@ namespace PiaoMate
             sb.AppendLine(FormatStatusLine(recycledCount));
             AppendSection(sb, "已导入到发票库", Imported, e => ShortSource(e.Source) + (e.Invoice != null && e.Invoice.Ok ? "（" + e.Invoice.Amount.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) + " 元）" : "") + (e.Detail.Length > 0 ? " — " + e.Detail : ""));
             AppendSection(sb, "门禁拦截", Blocked, e => ShortSource(e.Source) + " — " + e.Detail);
-            AppendSection(sb, "需在内置浏览器开票", BrowserItems, e => ShortSource(e.Source) + (e.Reason.Length > 0 ? " — " + e.Reason : ""));
+            string browserTitle = BrowserItems.Count > 0 && BrowserItems.All(b => b.DownloadOnly) ? "需在内置浏览器获取发票" : "需在内置浏览器开票";
+            AppendSection(sb, browserTitle, BrowserItems, e => ShortSource(e.Source) + (e.Reason.Length > 0 ? " — " + e.Reason : ""));
             AppendSection(sb, "已跳过", Skipped, e => ShortSource(e.Source) + " — " + e.Detail);
             AppendSection(sb, "失败", Failed, e => ShortSource(e.Source) + " — " + e.Detail);
             AppendSection(sb, "不支持", Unsupported, e => ShortSource(e.Source) + " — " + e.Detail);
@@ -122,6 +148,7 @@ namespace PiaoMate
         readonly InvoiceHistory history;
         readonly InputRouter router;
         readonly Downloader downloader;
+        readonly Downloader.HttpFetcher ownedHttp;
         /// <summary>
         /// 所有图片 OCR 发票导入前的人工核对确认回调（由 UI 弹出 OcrConfirmForm）：
         /// 返回 true 表示用户已核对/纠偏并确认（以用户确认的 Invoice 字段为准写入 OcrCache）；
@@ -139,8 +166,11 @@ namespace PiaoMate
             if (cfg == null) throw new ArgumentNullException("cfg");
             this.cfg = cfg;
             this.history = history ?? InvoiceHistory.Default;
-            router = new InputRouter(this.history, fetch, post);
-            downloader = new Downloader(fetch, post);
+            if (fetch == null || post == null) ownedHttp = new Downloader.HttpFetcher();
+            var f = fetch ?? ownedHttp.Fetch;
+            var p = post ?? ownedHttp.Post;
+            router = new InputRouter(this.history, f, p);
+            downloader = new Downloader(f, p);
             router.BuyerNames = downloader.BuyerNames = () => this.cfg.Companies.Select(c => c.Key);
         }
 
@@ -148,6 +178,7 @@ namespace PiaoMate
         {
             router.Dispose();
             downloader.Dispose();
+            if (ownedHttp != null) ownedHttp.Dispose();
         }
 
         public async Task<ImportSummary> ImportFiles(IEnumerable<string> paths, CancellationToken ct = default(CancellationToken))
@@ -208,7 +239,7 @@ namespace PiaoMate
                         break;
 
                     case RouteKind.IssueInBrowser:
-                        AddBrowserItem(summary, seenBrowserUrls, item.Source, item.Url, item.Reason);
+                        AddBrowserItem(summary, seenBrowserUrls, item.Source, item.Url, item.Reason, item.BrowserDownloadOnly);
                         break;
 
                     default:
@@ -300,7 +331,9 @@ namespace PiaoMate
             string tempDir = Path.Combine(cfg.StagingOrTemp("PiaoMate_drop"), Guid.NewGuid().ToString("N"));
             try
             {
-                var outcome = await downloader.FromText(url, tempDir, ct).ConfigureAwait(false);
+                var outcome = (item.ResolvedFiles != null && item.ResolvedFiles.Count > 0)
+                    ? await downloader.FromUrls(item.ResolvedFiles, url, tempDir, ct).ConfigureAwait(false)
+                    : await downloader.FromText(url, tempDir, ct).ConfigureAwait(false);
                 if (outcome.Pdfs.Count > 0)
                 {
                     // 下载页/开票平台链接在路由阶段拿不到 PDF，下载后在这里补做历史门禁与合规校验
@@ -329,15 +362,16 @@ namespace PiaoMate
                             summary.Failed.Add(new ImportEntry { Source = item.Source, Invoice = r.Invoice, Detail = r.Status });
                     }
                 }
-                else if (outcome.NeedsBrowser && !string.IsNullOrWhiteSpace(outcome.OpenUrl))
+                else if ((outcome.NeedsBrowser || item.ResolvedNeedsBrowser) && !string.IsNullOrWhiteSpace(outcome.OpenUrl))
                 {
-                    AddBrowserItem(summary, seenBrowserUrls, item.Source, outcome.OpenUrl, outcome.Message);
+                    AddBrowserItem(summary, seenBrowserUrls, item.Source, outcome.OpenUrl, outcome.Message, outcome.BrowserDownloadOnly || item.BrowserDownloadOnly);
                 }
                 else
                 {
                     summary.Failed.Add(new ImportEntry
                     {
                         Source = item.Source,
+                        Url = url,
                         Detail = !string.IsNullOrWhiteSpace(outcome.Message) ? outcome.Message : "未能下载发票 PDF"
                     });
                 }
@@ -345,7 +379,7 @@ namespace PiaoMate
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                summary.Failed.Add(new ImportEntry { Source = item.Source, Detail = "下载失败：" + ex.Message });
+                summary.Failed.Add(new ImportEntry { Source = item.Source, Url = url, Detail = "下载失败：" + ex.Message });
             }
             finally
             {
@@ -382,11 +416,11 @@ namespace PiaoMate
             return true;
         }
 
-        static void AddBrowserItem(ImportSummary summary, HashSet<string> seenBrowserUrls, string source, string url, string reason)
+        static void AddBrowserItem(ImportSummary summary, HashSet<string> seenBrowserUrls, string source, string url, string reason, bool downloadOnly = false)
         {
             string u = !string.IsNullOrWhiteSpace(url) ? url : source;
             if (string.IsNullOrWhiteSpace(u) || !seenBrowserUrls.Add(u)) return;
-            summary.BrowserItems.Add(new BrowserEntry { Source = source, Url = u, Reason = reason ?? "" });
+            summary.BrowserItems.Add(new BrowserEntry { Source = source, Url = u, Reason = reason ?? "", DownloadOnly = downloadOnly });
         }
 
         public static string FormatGateReason(RouteItem item)

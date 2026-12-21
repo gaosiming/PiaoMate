@@ -149,6 +149,7 @@ static class T
         DedupAndHistoryDeleteTests(f1, f2);
         CategoryTagTests();
         ImageOcrAndCacheTests(f1).GetAwaiter().GetResult();
+        TaxBureauAndBwjfTests(f1).GetAwaiter().GetResult();
 
         Console.WriteLine("通过 " + pass + "，失败 " + fail);
         return fail == 0 ? 0 : 1;
@@ -2537,6 +2538,204 @@ static class T
         {
             try { Directory.Delete(tmp, true); } catch { }
         }
+    }
+
+    static async System.Threading.Tasks.Task TaxBureauAndBwjfTests(string f1)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "fp_tax_bwjf_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var none = System.Threading.CancellationToken.None;
+            byte[] pdfBytes = File.ReadAllBytes(f1);
+
+            // 1. 电子税务局数电发票交付页识别 + HTTP 412 走内置浏览器获取模式
+            const string taxUrl = "https://dppt.example.chinatax.gov.cn:8443/v/2_26000000000000000001_TESTCODE";
+            Eq(true, Downloader.IsTaxBureauDeliveryUrl(taxUrl), "识别电子税务局 dppt 交付链接");
+            Eq(false, Downloader.IsTaxBureauDeliveryUrl("https://evilchinatax.gov.cn:8443/v/2_1_TEST"), "拒绝伪造 chinatax 后缀域名");
+            Eq(false, Downloader.IsTaxBureauDeliveryUrl("https://www.chinatax.gov.cn/news/1"), "非交付页不误判为电子税务局交付链接");
+
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> err412 =
+                (u, ct) => { throw new Exception("服务器返回 412 Precondition Failed"); };
+
+            using (var dl = new Downloader(err412, null))
+            {
+                var oTax = await dl.FromText(taxUrl, Path.Combine(tmp, "dl_tax"), none);
+                Eq(true, !oTax.Ok && oTax.NeedsBrowser && oTax.BrowserDownloadOnly && oTax.Message.Contains("电子税务局"), "412 电子税务局链接转内置浏览器下载模式");
+
+                var oOther = await dl.FromText("https://fp.example.test/invoice?id=1", Path.Combine(tmp, "dl_other"), none);
+                Eq(true, !oOther.Ok && oOther.NeedsBrowser && !oOther.BrowserDownloadOnly && oOther.Message.Contains("412"), "普通站点 412 转内置浏览器");
+            }
+
+            string taxQrPng = Path.Combine(tmp, "tax_qr.png");
+            using (var q = QrEncoder.Encode(taxUrl)) q.Save(taxQrPng, System.Drawing.Imaging.ImageFormat.Png);
+
+            using (var router = new InputRouter(new InvoiceHistory(Path.Combine(tmp, "hist_tax.tsv")), err412, null))
+            {
+                var item = (await router.RouteFiles(new[] { taxQrPng }, none)).Single();
+                Eq(RouteKind.IssueInBrowser, item.Kind, "电子税务局 412 二维码路由为内置浏览器");
+                Eq(true, item.BrowserDownloadOnly, "电子税务局 412 标记为仅下载模式（免选抬头）");
+                Eq(taxUrl, item.Url, "电子税务局 412 保留原链接");
+            }
+
+            var taxCfg = new Settings { RootDir = Path.Combine(tmp, "root_tax") };
+            taxCfg.EnsureSubDirs();
+            using (var importer = new MainImporter(taxCfg, new InvoiceHistory(Path.Combine(tmp, "hist_tax2.tsv")), err412, null))
+            {
+                var sum = await importer.ImportFiles(new[] { taxQrPng }, none);
+                Eq(0, sum.Unsupported.Count, "电子税务局 412 不再归入不支持");
+                Eq(1, sum.BrowserItems.Count, "电子税务局 412 进入 BrowserItems");
+                Eq(true, sum.BrowserItems[0].DownloadOnly && sum.BrowserItems[0].Url == taxUrl, "BrowserEntry 保留 DownloadOnly 与原链接");
+                Eq(true, sum.FormatReport().Contains("需在内置浏览器获取发票"), "纯下载型浏览器项文案区分于开票申请");
+            }
+
+            // 2. 百望金赋（bwjf.cn）适配：支持未编码嵌套 pdfUrl/ofdUrl/xmlUrl 与 allEleDeliveryError 的 jflj 短链中转
+            Eq(null, SiteAdapter.Find(new Uri("https://evilbwjf.cn/allEleDeliverySuccess?pdfUrl=https://fp.bwjf.cn/a.pdf")), "百望金赋拒绝伪造域名");
+            Eq(null, BwjfAdapter.ExtractDeliveryLink(new Uri("https://www.bwjf.cn/allEleDeliveryError?jflj=https%3A%2F%2Fevil.example.test%2Fu%2F1")), "jflj 拒绝非 bwjf.cn 域");
+
+            string rawPdf = "https://fp.bwjf.cn/downSignInvoice?enterpriseCode=1001&sellerName=%25E7%25A4%25BA%25E4%25BE%258B&jflx=pdf&fplxdm=82&sign=abc123&accountType=2";
+            string rawOfd = "https://fp.bwjf.cn/downSignInvoice?enterpriseCode=1001&sellerName=%25E7%25A4%25BA%25E4%25BE%258B&jflx=ofd&fplxdm=82&sign=abc123&accountType=2";
+            string rawXml = "https://fp.bwjf.cn/downSignInvoice?enterpriseCode=1001&sellerName=%25E7%25A4%25BA%25E4%25BE%258B&jflx=xml&fplxdm=82&sign=abc123&accountType=2";
+            string successUrl = "https://www.bwjf.cn/allEleDeliverySuccess?serialNumber=1001&pdfUrl=" + rawPdf + "&ofdUrl=" + rawOfd + "&xmlUrl=" + rawXml + "&fplxdm=82&gmfnsrsbh=91110000MA00000001&jshj=100.00";
+            string shortUrl = "https://fp.bwjf.cn/u/MOCKSHORT01";
+            string errorUrl = "https://www.bwjf.cn/allEleDeliveryError?enterpriseCode=1001&fphm=26110000000000000001&jflj=" + Uri.EscapeDataString(shortUrl);
+
+            Eq(rawPdf, BwjfAdapter.ExtractEmbeddedUrl(new Uri(successUrl).Query, "pdfUrl"), "百望金赋未转义 pdfUrl 精确截取并保留 %25 编码");
+            Eq(rawOfd, BwjfAdapter.ExtractEmbeddedUrl(new Uri(successUrl).Query, "ofdUrl"), "百望金赋未转义 ofdUrl 精确截取");
+            Eq(rawXml, BwjfAdapter.ExtractEmbeddedUrl(new Uri(successUrl).Query, "xmlUrl"), "百望金赋未转义 xmlUrl 在重复键处精确截断");
+            Eq("https://fp.bwjf.cn/downSignInvoice?jflx=pdf&sign=xyz",
+               BwjfAdapter.ExtractEmbeddedUrl("?pdfUrl=" + Uri.EscapeDataString("https://fp.bwjf.cn/downSignInvoice?jflx=pdf&sign=xyz") + "&ofdUrl=x", "pdfUrl"),
+               "百望金赋 URL 编码格式 pdfUrl 正常解码");
+
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> bwjfGet = (u, ct) =>
+            {
+                string s = u.AbsoluteUri;
+                if (s == errorUrl)
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "text/html", Body = System.Text.Encoding.UTF8.GetBytes("<html><body><div id=app>页面加载中...</div></body></html>") });
+                if (s == shortUrl)
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = new Uri(successUrl), ContentType = "text/html", Body = System.Text.Encoding.UTF8.GetBytes("<html><body><div id=app></div></body></html>") });
+                if (s == rawPdf)
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "dzfp_mock.pdf", Body = pdfBytes });
+                throw new Exception("服务器返回 404 Not Found");
+            };
+
+            string bwjfQrPng = Path.Combine(tmp, "bwjf_qr.png");
+            using (var q = QrEncoder.Encode(errorUrl)) q.Save(bwjfQrPng, System.Drawing.Imaging.ImageFormat.Png);
+
+            using (var router = new InputRouter(new InvoiceHistory(Path.Combine(tmp, "hist_bwjf.tsv")), bwjfGet, null))
+            {
+                var item = (await router.RouteFiles(new[] { bwjfQrPng }, none)).Single();
+                Eq(RouteKind.DownloadUrl, item.Kind, "百望金赋 allEleDeliveryError 二维码路由为自动下载");
+            }
+
+            var bwjfCfg = new Settings { RootDir = Path.Combine(tmp, "root_bwjf") };
+            bwjfCfg.EnsureSubDirs();
+            using (var importer = new MainImporter(bwjfCfg, new InvoiceHistory(Path.Combine(tmp, "hist_bwjf2.tsv")), bwjfGet, null))
+            {
+                var sum = await importer.ImportFiles(new[] { bwjfQrPng }, none);
+                Eq(1, sum.Imported.Count, "百望金赋二维码一键自动下载并整理入库");
+                Eq(0, sum.BrowserItems.Count, "百望金赋成功下载不弹内置浏览器");
+                Eq(true, File.Exists(sum.Imported[0].Target), "百望金赋归档 PDF 存在");
+            }
+
+            // 3. IssueForm 捕获能力：支持 PDF / XML / OFD / ZIP 压缩包并忽略非发票 XML
+            string sampleXmlText = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><EInvoice><Header><EIid>26110000000000000088</EIid></Header><EInvoiceData><SellerInformation><SellerName>示例销售有限公司</SellerName></SellerInformation><BuyerInformation><BuyerName>示例科技有限公司</BuyerName><BuyerIdNum>91110000MA00000001</BuyerIdNum></BuyerInformation><BasicInformation><TotalTax-includedAmount>88.50</TotalTax-includedAmount><IssueTime>2026-12-15 10:00:00</IssueTime></BasicInformation><IssuItemInformation><ItemName>*信息技术服务*测试费</ItemName></IssuItemInformation></EInvoiceData></EInvoice>";
+            byte[] xmlBytes = System.Text.Encoding.UTF8.GetBytes(sampleXmlText);
+            byte[] ofdBytes;
+            using (var ms = new MemoryStream())
+            {
+                using (var z = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+                {
+                    var e1 = z.CreateEntry("OFD.xml");
+                    using (var w = new StreamWriter(e1.Open())) w.Write("<?xml version=\"1.0\"?><ofd:OFD xmlns:ofd=\"http://www.ofdspec.org/2016\"/>");
+                    var e2 = z.CreateEntry("Doc_0/Attachs/original_invoice.xml");
+                    using (var s = e2.Open()) s.Write(xmlBytes, 0, xmlBytes.Length);
+                }
+                ofdBytes = ms.ToArray();
+            }
+            byte[] zipBytes;
+            using (var ms = new MemoryStream())
+            {
+                using (var z = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+                {
+                    var eTxt = z.CreateEntry("readme.txt");
+                    using (var w = new StreamWriter(eTxt.Open())) w.Write("hello");
+                    var eXml = z.CreateEntry("inv.xml");
+                    using (var s = eXml.Open()) s.Write(xmlBytes, 0, xmlBytes.Length);
+                    var ePdf = z.CreateEntry("inv.pdf");
+                    using (var s = ePdf.Open()) s.Write(pdfBytes, 0, pdfBytes.Length);
+                }
+                zipBytes = ms.ToArray();
+            }
+
+            Eq(".pdf", IssueForm.ExtractInvoicePayloads(pdfBytes, "a.bin").Single().Ext, "IssueForm 识别 PDF 字节流");
+            Eq(".xml", IssueForm.ExtractInvoicePayloads(xmlBytes, "a.xml", "application/xml").Single().Ext, "IssueForm 识别数电 XML");
+            Eq(".ofd", IssueForm.ExtractInvoicePayloads(ofdBytes, "a.ofd").Single().Ext, "IssueForm 识别数电 OFD");
+            Eq(0, IssueForm.ExtractInvoicePayloads(System.Text.Encoding.UTF8.GetBytes("<svg></svg>"), "icon.xml", "application/xml").Count, "IssueForm 忽略非发票 XML");
+            var fromZip = IssueForm.ExtractInvoicePayloads(zipBytes, "all.zip", "", allowZip: true);
+            Eq("inv.pdf,inv.xml", string.Join(",", fromZip.Select(p => p.FileName)), "IssueForm 从下载的 ZIP 压缩包提取发票且优先 PDF");
+
+            // 4. 优化回归：MainImporter 复用路由阶段解析出的平台地址（不重复请求短链/POST 接口）；
+            //    诺诺 VALID_CODE_VIEW / VALID_BUYER_NAME_VIEW 标记 DownloadOnly（免弹选抬头窗口）
+            int nuonuoShortGets = 0, nuonuoOrderPosts = 0;
+            const string nnShort = "https://nnfp.jss.com.cn/invoice/scan/k.do?s=MOCK01!!TEST";
+            const string nnPage = "https://nnfp.jss.com.cn/scan-invoice/?paramList=QY_ORDER!!!!!!!MOCK01!!TEST";
+            const string nnPdf = "https://oss.jss.com.cn/mock_once.pdf";
+            string nnView = "INVOICE_TEMPLATE_VIEW";
+            Func<Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> nnGet = (u, ct) =>
+            {
+                if (u.AbsoluteUri == nnShort)
+                {
+                    nuonuoShortGets++;
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = new Uri(nnPage), ContentType = "text/html", Body = System.Text.Encoding.UTF8.GetBytes("<html></html>") });
+                }
+                if (u.AbsoluteUri == nnPdf)
+                    return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/pdf", FileName = "mock_once.pdf", Body = pdfBytes });
+                throw new Exception("服务器返回 404 Not Found");
+            };
+            Func<Uri, IDictionary<string, string>, Uri, System.Threading.CancellationToken, System.Threading.Tasks.Task<FetchResult>> nnPost = (u, form, referer, ct) =>
+            {
+                nuonuoOrderPosts++;
+                string body = nnView == "INVOICE_TEMPLATE_VIEW"
+                    ? "{\"status\":\"0000\",\"routeView\":\"INVOICE_TEMPLATE_VIEW\",\"data\":{\"invoiceSimpleVo\":{\"url\":\"" + nnPdf + "\"}}}"
+                    : "{\"status\":\"0000\",\"routeView\":\"" + nnView + "\",\"data\":{\"invoiceId\":\"INV1\",\"saleTaxNum\":\"91110000MA00000002\"}}";
+                return System.Threading.Tasks.Task.FromResult(new FetchResult { FinalUri = u, ContentType = "application/json", Body = System.Text.Encoding.UTF8.GetBytes(body) });
+            };
+            var optCfg = new Settings { RootDir = Path.Combine(tmp, "root_opt") };
+            optCfg.EnsureSubDirs();
+            using (var importer = new MainImporter(optCfg, new InvoiceHistory(Path.Combine(tmp, "hist_opt.tsv")), nnGet, nnPost))
+            {
+                var sum = await importer.ImportText(nnShort, none);
+                Eq(1, sum.Imported.Count, "诺诺订单链接经 MainImporter 成功导入");
+                Eq(1, nuonuoShortGets, "复用路由结果后仅 GET 一次短链");
+                Eq(1, nuonuoOrderPosts, "复用路由结果后仅 POST 一次订单查询接口");
+
+                nnView = "VALID_CODE_VIEW";
+                var sumCode = await importer.ImportText(nnShort, none);
+                Eq(1, sumCode.BrowserItems.Count, "VALID_CODE_VIEW 转内置浏览器");
+                Eq(true, sumCode.BrowserItems[0].DownloadOnly, "VALID_CODE_VIEW 标记 DownloadOnly 免弹选抬头");
+
+                nnView = "MAKE_INVOICE_VIEW";
+                var sumMake = await importer.ImportText(nnShort, none);
+                Eq(1, sumMake.BrowserItems.Count, "MAKE_INVOICE_VIEW 转内置浏览器");
+                Eq(false, sumMake.BrowserItems[0].DownloadOnly, "MAKE_INVOICE_VIEW 仍保持扫码开票模式（需选抬头并自动填表）");
+            }
+
+            // 5. 无法自动下载的 HTTP(S) 链接（非 404 微信码）暴露在 ManualBrowserItems，供用户选择用内置浏览器人工操作并自动捕获
+            var manualSum = new ImportSummary();
+            manualSum.Unsupported.Add(new ImportEntry { Source = "qr.png", Url = "https://nnfp.jss.com.cn/invoice/scan/k.do?s=FAIL1", Detail = "开票失败" });
+            manualSum.Unsupported.Add(new ImportEntry { Source = "wx.png", Url = "https://fp.example.com/order?ddh=404", Detail = "访问失败：服务器返回 404。" + Downloader.NotFoundHint });
+            manualSum.Failed.Add(new ImportEntry { Source = "err.png", Url = "https://fp.example.com/timeout", Detail = "下载失败：超时" });
+            manualSum.BrowserItems.Add(new BrowserEntry { Source = "b.png", Url = "https://fp.example.com/already", Reason = "已在 BrowserItems" });
+            manualSum.Failed.Add(new ImportEntry { Source = "dup.png", Url = "https://fp.example.com/already", Detail = "重复链接" });
+            manualSum.Unsupported.Add(new ImportEntry { Source = "noturl", Url = "纯文本", Detail = "不是网址" });
+            var manual = manualSum.ManualBrowserItems;
+            Eq(2, manual.Count, "ManualBrowserItems 过滤掉微信404码、重复项及非网址");
+            Eq(true, manual.All(m => m.DownloadOnly), "ManualBrowserItems 默认使用人工获取/自动捕获模式（免选抬头）");
+            Eq("https://fp.example.com/timeout,https://nnfp.jss.com.cn/invoice/scan/k.do?s=FAIL1",
+               string.Join(",", manual.Select(m => m.Url)), "ManualBrowserItems 包含失败链接和 Unsupported 链接");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
     }
 
     static IEnumerable<TControl> FindControls<TControl>(Control root) where TControl : Control

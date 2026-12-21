@@ -508,17 +508,30 @@ namespace PiaoMate
             lblStatus.Text = summary.FormatStatusLine(recycled);
             if (summary.HasAnyChange) Scan();
 
+            var manualItems = summary.ManualBrowserItems;
+            bool openManual = false;
             if (summary.HasIssues || summary.Imported.Count > 0 || summary.Skipped.Count > 0)
             {
                 var icon = summary.HasIssues ? MessageBoxIcon.Warning : MessageBoxIcon.Information;
-                MessageBox.Show(this, summary.FormatReport(recycled), Text, MessageBoxButtons.OK, icon);
+                string report = summary.FormatReport(recycled);
+                if (manualItems.Count > 0)
+                {
+                    report += "\n\n有 " + manualItems.Count + " 个链接无法自动下载。是否用内置浏览器打开，人工操作（如输验证码、查看详情或点下载）并自动捕获导入？";
+                    openManual = MessageBox.Show(this, report, Text, MessageBoxButtons.YesNo, icon, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+                }
+                else
+                {
+                    MessageBox.Show(this, report, Text, MessageBoxButtons.OK, icon);
+                }
             }
 
             // 只能用微信扫码开票的：直接显示二维码让用户用手机扫
             WeChatQrForm.ShowFor(this, summary.WeChatOnlyUrls);
 
-            if (summary.BrowserItems.Count > 0)
-                OpenIssueBrowserItems(summary.BrowserItems);
+            var toOpen = new List<BrowserEntry>(summary.BrowserItems);
+            if (openManual) toOpen.AddRange(manualItems);
+            if (toOpen.Count > 0)
+                OpenIssueBrowserItems(toOpen);
         }
 
         /// <summary>把网址生成二维码图片放到剪贴板。</summary>
@@ -543,13 +556,24 @@ namespace PiaoMate
         void OpenIssueBrowserItems(IList<BrowserEntry> browserItems)
         {
             if (IsDisposed || browserItems == null || browserItems.Count == 0) return;
+            var downloadItems = browserItems.Where(b => b.DownloadOnly || Downloader.IsTaxBureauDeliveryUrl(b.Url)).ToList();
+            var issueItems = browserItems.Where(b => !b.DownloadOnly && !Downloader.IsTaxBureauDeliveryUrl(b.Url)).ToList();
+            foreach (var b in downloadItems)
+            {
+                var f = new IssueForm(cfg, b.Url, cfg.EffectiveArchiveDir, history, res =>
+                {
+                    if (!IsDisposed) Scan();
+                }, downloadOnly: true);
+                f.Show(this);
+            }
+            if (issueItems.Count == 0) return;
             if (IssueForm.Companies(cfg).Count == 0)
             {
                 MessageBox.Show(this, "检测到开票申请页，但还没有可用的开票抬头。请在主窗口筛选区选「自定义…」填写公司名称和税号，或在配置文件 PiaoMate.config 中用 CompanyN=名称|税号 添加备选公司。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (!IssuePicker.Pick(this, cfg)) return;
-            foreach (var b in browserItems)
+            foreach (var b in issueItems)
             {
                 var f = new IssueForm(cfg, b.Url, cfg.EffectiveArchiveDir, history, res =>
                 {

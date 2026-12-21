@@ -22,7 +22,7 @@ namespace PiaoMate
             public string LocalPdf;
             public string OpenUrl = "";
             public ListViewItem Item;
-            public bool Removed, Running, NeedsBrowser, WeChatOnly;
+            public bool Removed, Running, NeedsBrowser, BrowserDownloadOnly, WeChatOnly;
             /// <summary>已整理的发票（Invoice.Path 指向整理后的文件）。</summary>
             public readonly List<OrganizeItem> Done = new List<OrganizeItem>();
         }
@@ -154,7 +154,8 @@ namespace PiaoMate
                 if (lv.SelectedItems.Count == 0) { e.Cancel = true; return; }
                 miShow.Enabled = miCopyPath.Enabled = DoneFiles(SelectedJobs()).Any();
             };
-            menu.Items.Add("在内置浏览器中开票", null, (s, e) => OpenIssueForSelected());
+            menu.Items.Add("在内置浏览器中开票", null, (s, e) => OpenIssueForSelected(false));
+            menu.Items.Add("在内置浏览器人工获取（自动捕获）", null, (s, e) => OpenIssueForSelected(true));
             menu.Items.Add("在浏览器打开链接", null, (s, e) => OpenSelectedUrl());
             menu.Items.Add("显示二维码（用微信扫）", null, (s, e) =>
             {
@@ -268,21 +269,25 @@ namespace PiaoMate
             }
         }
 
-        void OpenIssueForSelected()
+        void OpenIssueForSelected(bool forceDownloadOnly = false)
         {
             if (lv.SelectedItems.Count == 0) { MessageBox.Show(this, "请先选中一行（需有链接）。", Text); return; }
             var j = (Job)lv.SelectedItems[0].Tag;
             if (j.OpenUrl.Length == 0) { MessageBox.Show(this, "该行没有可打开的链接。", Text); return; }
-            OpenIssue(j);
+            OpenIssue(j, forceDownloadOnly);
         }
 
-        void OpenIssue(Job j)
+        void OpenIssue(Job j, bool forceDownloadOnly = false)
         {
             if (IsDisposed || j.Removed) return;
             string dst = txtDst.Text.Trim();
             if (dst.Length == 0) { MessageBox.Show(this, "请先在主窗口选择发票根目录。", Text); return; }
-            if (IssueForm.Companies(cfg).Count == 0) { MessageBox.Show(this, "还没有可用的开票抬头。请在主窗口筛选区选「自定义…」填写公司名称和税号，或在配置文件 PiaoMate.config 中用 CompanyN=名称|税号 添加备选公司。", Text); return; }
-            if (!IssuePicker.Pick(this, cfg)) return;
+            bool dlOnly = forceDownloadOnly || j.BrowserDownloadOnly || Downloader.IsTaxBureauDeliveryUrl(j.OpenUrl);
+            if (!dlOnly)
+            {
+                if (IssueForm.Companies(cfg).Count == 0) { MessageBox.Show(this, "还没有可用的开票抬头。请在主窗口筛选区选「自定义…」填写公司名称和税号，或在配置文件 PiaoMate.config 中用 CompanyN=名称|税号 添加备选公司。", Text); return; }
+                if (!IssuePicker.Pick(this, cfg)) return;
+            }
             var f = new IssueForm(cfg, j.OpenUrl, dst, history, res =>
             {
                 Changed = true;
@@ -293,7 +298,7 @@ namespace PiaoMate
                 if (r.Verified) SetRow(j, r.Invoice.Ok ? "已整理" : "已整理(未识别)", prev + r.Target, r.Invoice.Ok ? Color.DarkGreen : Color.DarkOrange);
                 else if (r.Blocked) SetRow(j, "已拦截", r.Status, Color.Firebrick);
                 else SetRow(j, "失败", r.Status, Color.Firebrick);
-            });
+            }, downloadOnly: dlOnly);
             f.Show(this);
         }
 
@@ -432,7 +437,16 @@ namespace PiaoMate
                 if (o != null && o.NeedsBrowser && j.OpenUrl.Length > 0)
                 {
                     j.NeedsBrowser = true;
-                    SetRow(j, "需开票", "打开的是开票/下载页面，需要填写抬头等信息。已在内置浏览器中打开（也可双击此行），自动填写后请核对并提交，生成的发票会自动整理。", Color.DarkBlue);
+                    j.BrowserDownloadOnly = o.BrowserDownloadOnly || Downloader.IsTaxBureauDeliveryUrl(j.OpenUrl);
+                    if (j.BrowserDownloadOnly)
+                    {
+                        string tip = Downloader.IsTaxBureauDeliveryUrl(j.OpenUrl)
+                            ? "这是电子税务局发票交付页，已在内置浏览器中打开（也可双击此行），在页面中点击下载 PDF / OFD / XML 即可自动整理归档。"
+                            : "需要在内置浏览器中完成验证或下载（无需选择开票抬头）。已在内置浏览器中打开（也可双击此行），获取发票后会自动整理归档。";
+                        SetRow(j, "需浏览器获取", tip, Color.DarkBlue);
+                    }
+                    else
+                        SetRow(j, "需开票", "打开的是开票/下载页面，需要填写抬头等信息。已在内置浏览器中打开（也可双击此行），自动填写后请核对并提交，生成的发票会自动整理。", Color.DarkBlue);
                     // 队列中没有其他待处理项时自动打开，避免批量时弹出多个窗口
                     if (queue.Count == 0) BeginInvoke((Action)(() => OpenIssue(j)));
                 }

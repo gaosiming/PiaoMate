@@ -65,7 +65,8 @@ if ($Test) {
 $outputs = @()
 foreach ($ed in $editions) {
     Write-Host ("编译 PiaoMate（{0} / {1}）…" -f $ed, $Configuration) -ForegroundColor Cyan
-    dotnet build $csproj -c $Configuration "-p:Edition=$ed" -nologo
+    # 切换 Edition（Public/Internal）时仅变更 MSBuild 属性可能被增量编译跳过，导致漏嵌/误嵌内置公司资源
+    dotnet build $csproj -c $Configuration "-p:Edition=$ed" --no-incremental -nologo
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $exe = Join-Path $root ("src\bin\{0}\net48\PiaoMate.exe" -f $Configuration)
